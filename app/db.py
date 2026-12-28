@@ -26,14 +26,22 @@ class ChatRepository(Protocol):
     def get_user_by_username(self, username: str) -> dict[str, Any] | None: ...
     def get_user_by_id(self, user_id: int) -> dict[str, Any] | None: ...
     def list_users(self) -> list[dict[str, Any]]: ...
-    def list_rooms(self) -> list[dict[str, Any]]: ...
+    def list_rooms(self, user_id: int | None = None) -> list[dict[str, Any]]: ...
     def get_room(self, room_id: int) -> dict[str, Any] | None: ...
     def create_room(self, name: str, description: str = "") -> dict[str, Any]: ...
     def is_room_member(self, room_id: int, user_id: int) -> bool: ...
+    def get_room_member_ids(self, room_id: int) -> list[int]: ...
     def get_or_create_dm(
         self, current_user_id: int, other_user_id: int
     ) -> dict[str, Any]: ...
     def list_dms(self, user_id: int) -> list[dict[str, Any]]: ...
+    def mark_room_read(
+        self,
+        room_id: int,
+        user_id: int,
+        last_read_message_id: int | None = None,
+    ) -> dict[str, Any]: ...
+    def get_room_reads(self, room_id: int) -> list[dict[str, Any]]: ...
     def list_messages(
         self,
         room_id: int,
@@ -164,7 +172,58 @@ class PostgresRepository:
                 )
                 return list(cur.fetchall())
 
-    def list_rooms(self) -> list[dict[str, Any]]:
+    def _attach_room_activity(
+        self, cur: Any, rooms: list[dict[str, Any]], user_id: int | None
+    ) -> list[dict[str, Any]]:
+        if not rooms:
+            return rooms
+        room_ids = [r["id"] for r in rooms]
+
+        cur.execute(
+            """
+            SELECT DISTINCT ON (room_id)
+                id, room_id, sender, content, created_at
+            FROM messages
+            WHERE room_id = ANY(%s)
+            ORDER BY room_id, created_at DESC, id DESC
+            """,
+            (room_ids,),
+        )
+        last_by_room = {
+            row["room_id"]: {
+                "id": row["id"],
+                "sender": row["sender"],
+                "content": row["content"],
+                "created_at": row["created_at"],
+            }
+            for row in cur.fetchall()
+        }
+
+        unread_by_room: dict[int, int] = {}
+        if user_id is not None:
+            cur.execute(
+                """
+                SELECT m.room_id, COUNT(*)::int AS unread_count
+                FROM messages m
+                LEFT JOIN room_reads rr
+                    ON rr.room_id = m.room_id AND rr.user_id = %s
+                WHERE m.room_id = ANY(%s)
+                  AND m.id > COALESCE(rr.last_read_message_id, 0)
+                  AND COALESCE(m.user_id, -1) <> %s
+                GROUP BY m.room_id
+                """,
+                (user_id, room_ids, user_id),
+            )
+            unread_by_room = {
+                row["room_id"]: row["unread_count"] for row in cur.fetchall()
+            }
+
+        for room in rooms:
+            room["last_message"] = last_by_room.get(room["id"])
+            room["unread_count"] = unread_by_room.get(room["id"], 0)
+        return rooms
+
+    def list_rooms(self, user_id: int | None = None) -> list[dict[str, Any]]:
         pool = self._require_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
@@ -176,7 +235,8 @@ class PostgresRepository:
                     ORDER BY id ASC
                     """
                 )
-                return list(cur.fetchall())
+                rooms = list(cur.fetchall())
+                return self._attach_room_activity(cur, rooms, user_id)
 
     def get_room(self, room_id: int) -> dict[str, Any] | None:
         pool = self._require_pool()
@@ -208,6 +268,8 @@ class PostgresRepository:
                     room = cur.fetchone()
                 conn.commit()
                 assert room is not None
+                room["unread_count"] = 0
+                room["last_message"] = None
                 return room
         except UniqueViolation as exc:
             raise RoomAlreadyExistsError(f"Room '{name}' already exists") from exc
@@ -225,6 +287,21 @@ class PostgresRepository:
                     (room_id, user_id),
                 )
                 return cur.fetchone() is not None
+
+    def get_room_member_ids(self, room_id: int) -> list[int]:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT user_id
+                    FROM room_members
+                    WHERE room_id = %s
+                    ORDER BY user_id ASC
+                    """,
+                    (room_id,),
+                )
+                return [row["user_id"] for row in cur.fetchall()]
 
     def get_or_create_dm(
         self, current_user_id: int, other_user_id: int
@@ -273,13 +350,17 @@ class PostgresRepository:
                 other_user = cur.fetchone()
             conn.commit()
             assert other_user is not None
-            return {
+            dm_room = {
                 "id": room["id"],
                 "name": room["name"],
                 "is_dm": True,
                 "other_user": other_user,
                 "created_at": room["created_at"],
             }
+            with pool.connection() as conn2:
+                with conn2.cursor() as cur2:
+                    self._attach_room_activity(cur2, [dm_room], current_user_id)
+            return dm_room
 
     def list_dms(self, user_id: int) -> list[dict[str, Any]]:
         pool = self._require_pool()
@@ -307,7 +388,7 @@ class PostgresRepository:
                     (user_id, user_id),
                 )
                 rows = cur.fetchall()
-                return [
+                dms = [
                     {
                         "id": row["id"],
                         "name": row["name"],
@@ -320,6 +401,75 @@ class PostgresRepository:
                     }
                     for row in rows
                 ]
+                self._attach_room_activity(cur, dms, user_id)
+                dms.sort(
+                    key=lambda d: (
+                        d["last_message"]["created_at"]
+                        if d["last_message"]
+                        else d["created_at"]
+                    ),
+                    reverse=True,
+                )
+                return dms
+
+    def mark_room_read(
+        self,
+        room_id: int,
+        user_id: int,
+        last_read_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                target_id = last_read_message_id
+                if target_id is None:
+                    cur.execute(
+                        "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE room_id = %s",
+                        (room_id,),
+                    )
+                    row = cur.fetchone()
+                    target_id = row["max_id"] if row else 0
+
+                cur.execute(
+                    """
+                    INSERT INTO room_reads (room_id, user_id, last_read_message_id, read_at)
+                    VALUES (%s, %s, %s, NOW())
+                    ON CONFLICT (room_id, user_id) DO UPDATE
+                    SET last_read_message_id = GREATEST(
+                            room_reads.last_read_message_id,
+                            EXCLUDED.last_read_message_id
+                        ),
+                        read_at = NOW()
+                    RETURNING room_id, user_id, last_read_message_id, read_at
+                    """,
+                    (room_id, user_id, target_id),
+                )
+                receipt = cur.fetchone()
+                cur.execute(
+                    "SELECT username FROM users WHERE id = %s",
+                    (user_id,),
+                )
+                user_row = cur.fetchone()
+            conn.commit()
+            assert receipt is not None
+            receipt["username"] = user_row["username"] if user_row else ""
+            return receipt
+
+    def get_room_reads(self, room_id: int) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT rr.user_id, u.username, rr.last_read_message_id, rr.read_at
+                    FROM room_reads rr
+                    JOIN users u ON u.id = rr.user_id
+                    WHERE rr.room_id = %s
+                    ORDER BY rr.read_at DESC
+                    """,
+                    (room_id,),
+                )
+                return list(cur.fetchall())
 
     def _fetch_reactions_by_message(
         self, cur: Any, message_ids: list[int]
