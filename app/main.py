@@ -14,14 +14,36 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 
+from app.auth import (
+    InvalidTokenError,
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+)
 from app.config import settings
-from app.db import ChatRepository, PostgresRepository, RoomAlreadyExistsError
-from app.schemas import MessageCreate, MessageOut, RoomCreate, RoomOut
+from app.db import (
+    ChatRepository,
+    PostgresRepository,
+    RoomAlreadyExistsError,
+    UserAlreadyExistsError,
+)
+from app.schemas import (
+    AuthCredentials,
+    AuthTokenOut,
+    MessageCreate,
+    MessageOut,
+    RoomCreate,
+    RoomOut,
+    UserOut,
+)
 from app.ws import ConnectionManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_repo(request: Request) -> ChatRepository:
@@ -30,6 +52,35 @@ def get_repo(request: Request) -> ChatRepository:
 
 def get_ws_manager(request: Request) -> ConnectionManager:
     return request.app.state.ws_manager
+
+
+def _resolve_user_from_token(token: str, db: ChatRepository) -> dict | None:
+    try:
+        payload = decode_access_token(token)
+        user_id = int(payload["sub"])
+    except (InvalidTokenError, ValueError, TypeError):
+        return None
+    return db.get_user_by_id(user_id)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: ChatRepository = Depends(get_repo),
+) -> dict:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user = _resolve_user_from_token(credentials.credentials, db)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
 
 
 def _serialize_message(row: dict) -> dict:
@@ -54,7 +105,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     application = FastAPI(
         title="OnlineChat",
         description="Simple real-time chat app built with FastAPI, WebSockets, and PostgreSQL.",
-        version="0.3.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
     application.state.repo = repo
@@ -71,8 +122,66 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     def serve_index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @application.post(
+        "/api/auth/register",
+        response_model=AuthTokenOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def register(
+        payload: AuthCredentials,
+        db: ChatRepository = Depends(get_repo),
+    ) -> dict:
+        password_hash = hash_password(payload.password)
+        try:
+            user = db.create_user(
+                username=payload.username,
+                password_hash=password_hash,
+            )
+        except UserAlreadyExistsError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+
+        token = create_access_token(user_id=user["id"], username=user["username"])
+        return {"access_token": token, "token_type": "bearer", "user": user}
+
+    @application.post("/api/auth/login", response_model=AuthTokenOut)
+    def login(
+        payload: AuthCredentials,
+        db: ChatRepository = Depends(get_repo),
+    ) -> dict:
+        record = db.get_user_by_username(payload.username)
+        if record is None or not verify_password(payload.password, record["password_hash"]):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username or password",
+            )
+
+        user = {
+            "id": record["id"],
+            "username": record["username"],
+            "created_at": record["created_at"],
+        }
+        token = create_access_token(user_id=user["id"], username=user["username"])
+        return {"access_token": token, "token_type": "bearer", "user": user}
+
+    @application.get("/api/auth/me", response_model=UserOut)
+    def read_me(current_user: dict = Depends(get_current_user)) -> dict:
+        return current_user
+
+    @application.get("/api/users", response_model=list[UserOut])
+    def list_users(
+        _: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> list[dict]:
+        return db.list_users()
+
     @application.get("/api/rooms", response_model=list[RoomOut])
-    def list_rooms(db: ChatRepository = Depends(get_repo)) -> list[dict]:
+    def list_rooms(
+        _: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> list[dict]:
         return db.list_rooms()
 
     @application.post(
@@ -82,6 +191,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     )
     def create_room(
         payload: RoomCreate,
+        _: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
     ) -> dict:
         try:
@@ -95,6 +205,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     @application.get("/api/rooms/{room_id}/online")
     def room_online_users(
         room_id: int,
+        _: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
         manager: ConnectionManager = Depends(get_ws_manager),
     ) -> dict:
@@ -112,6 +223,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     def list_messages(
         room_id: int,
         limit: int = Query(default=50, ge=1, le=200),
+        _: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
     ) -> list[dict]:
         if db.get_room(room_id) is None:
@@ -129,6 +241,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     async def create_message(
         room_id: int,
         payload: MessageCreate,
+        current_user: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
         manager: ConnectionManager = Depends(get_ws_manager),
     ) -> dict:
@@ -141,8 +254,9 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         saved = await run_in_threadpool(
             db.create_message,
             room_id,
-            payload.sender,
+            current_user["username"],
             payload.content,
+            current_user["id"],
         )
         await manager.broadcast(
             room_id,
@@ -154,10 +268,21 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     async def websocket_chat(
         websocket: WebSocket,
         room_id: int,
-        username: str = Query(default="anonymous"),
+        token: str | None = Query(default=None),
     ) -> None:
         db: ChatRepository = websocket.app.state.repo
         manager: ConnectionManager = websocket.app.state.ws_manager
+
+        if not token:
+            await websocket.accept()
+            await websocket.close(code=4001, reason="Authentication required")
+            return
+
+        user = await run_in_threadpool(_resolve_user_from_token, token, db)
+        if user is None:
+            await websocket.accept()
+            await websocket.close(code=4001, reason="Invalid or expired token")
+            return
 
         room = await run_in_threadpool(db.get_room, room_id)
         if room is None:
@@ -165,15 +290,16 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
             await websocket.close(code=4004, reason="Room not found")
             return
 
-        clean_username = username.strip()[:64] or "anonymous"
-        await manager.connect(room_id, websocket, clean_username)
+        username = user["username"]
+        user_id = user["id"]
+        await manager.connect(room_id, websocket, username)
 
         await manager.broadcast(
             room_id,
             {
                 "type": "presence",
                 "action": "join",
-                "username": clean_username,
+                "username": username,
                 "online_users": manager.active_users(room_id),
             },
         )
@@ -188,7 +314,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                         room_id,
                         {
                             "type": "typing",
-                            "username": clean_username,
+                            "username": username,
                             "is_typing": bool(data.get("is_typing", False)),
                         },
                         exclude=websocket,
@@ -214,8 +340,9 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                 saved = await run_in_threadpool(
                     db.create_message,
                     room_id,
-                    clean_username,
+                    username,
                     raw_content,
+                    user_id,
                 )
                 await manager.broadcast(
                     room_id,
@@ -230,7 +357,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                 {
                     "type": "presence",
                     "action": "leave",
-                    "username": clean_username,
+                    "username": username,
                     "online_users": manager.active_users(room_id),
                 },
             )

@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import RoomAlreadyExistsError
+from app.db import RoomAlreadyExistsError, UserAlreadyExistsError
 from app.main import create_app
 
 
@@ -12,8 +12,10 @@ class InMemoryRepository:
     """In-memory ChatRepository implementation for fast unit/API tests."""
 
     def __init__(self) -> None:
+        self._users: list[dict[str, Any]] = []
         self._rooms: list[dict[str, Any]] = []
         self._messages: list[dict[str, Any]] = []
+        self._user_seq = 0
         self._room_seq = 0
         self._msg_seq = 0
 
@@ -30,6 +32,52 @@ class InMemoryRepository:
 
     def ping(self) -> bool:
         return True
+
+    def create_user(self, username: str, password_hash: str) -> dict[str, Any]:
+        if any(u["username"] == username for u in self._users):
+            raise UserAlreadyExistsError(f"Username '{username}' is already taken")
+        self._user_seq += 1
+        user = {
+            "id": self._user_seq,
+            "username": username,
+            "password_hash": password_hash,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self._users.append(user)
+        return {
+            "id": user["id"],
+            "username": user["username"],
+            "created_at": user["created_at"],
+        }
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        for user in self._users:
+            if user["username"] == username:
+                return dict(user)
+        return None
+
+    def get_user_by_id(self, user_id: int) -> dict[str, Any] | None:
+        for user in self._users:
+            if user["id"] == user_id:
+                return {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "created_at": user["created_at"],
+                }
+        return None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        return sorted(
+            [
+                {
+                    "id": u["id"],
+                    "username": u["username"],
+                    "created_at": u["created_at"],
+                }
+                for u in self._users
+            ],
+            key=lambda u: u["username"],
+        )
 
     def list_rooms(self) -> list[dict[str, Any]]:
         return list(self._rooms)
@@ -58,12 +106,17 @@ class InMemoryRepository:
         return room_messages[-limit:]
 
     def create_message(
-        self, room_id: int, sender: str, content: str
+        self,
+        room_id: int,
+        sender: str,
+        content: str,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
         self._msg_seq += 1
         message = {
             "id": self._msg_seq,
             "room_id": room_id,
+            "user_id": user_id,
             "sender": sender,
             "content": content,
             "created_at": datetime.now(timezone.utc),
@@ -79,30 +132,77 @@ def client() -> TestClient:
         yield test_client
 
 
+def register_user(client: TestClient, username: str, password: str = "secret123") -> dict:
+    res = client.post(
+        "/api/auth/register",
+        json={"username": username, "password": password},
+    )
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def auth_headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_health_and_static_assets(client: TestClient) -> None:
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {"status": "ok", "database": "connected"}
 
-    index = client.get("/")
-    assert index.status_code == 200
-    assert "OnlineChat" in index.text
+    assert client.get("/").status_code == 200
+    assert client.get("/static/style.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
 
-    css = client.get("/static/style.css")
-    assert css.status_code == 200
 
-    js = client.get("/static/app.js")
-    assert js.status_code == 200
+def test_auth_register_login_and_protection(client: TestClient) -> None:
+    # Unauthenticated access should be rejected
+    assert client.get("/api/rooms").status_code == 401
+    assert client.get("/api/auth/me").status_code == 401
+
+    registered = register_user(client, "Alice")
+    assert registered["user"]["username"] == "alice"
+    token = registered["access_token"]
+
+    # Duplicate registration fails with 409
+    dup = client.post(
+        "/api/auth/register",
+        json={"username": "alice", "password": "otherpassword"},
+    )
+    assert dup.status_code == 409
+
+    # Wrong password fails with 401
+    bad_login = client.post(
+        "/api/auth/login",
+        json={"username": "alice", "password": "wrongpassword"},
+    )
+    assert bad_login.status_code == 401
+
+    # Valid login succeeds
+    good_login = client.post(
+        "/api/auth/login",
+        json={"username": "alice", "password": "secret123"},
+    )
+    assert good_login.status_code == 200
+    assert good_login.json()["user"]["username"] == "alice"
+
+    # /api/auth/me works with Bearer token
+    me = client.get("/api/auth/me", headers=auth_headers(token))
+    assert me.status_code == 200
+    assert me.json()["username"] == "alice"
 
 
 def test_rooms_crud_and_conflict(client: TestClient) -> None:
-    rooms = client.get("/api/rooms")
+    alice = register_user(client, "alice")
+    headers = auth_headers(alice["access_token"])
+
+    rooms = client.get("/api/rooms", headers=headers)
     assert rooms.status_code == 200
-    names = [r["name"] for r in rooms.json()]
-    assert names == ["general", "random"]
+    assert [r["name"] for r in rooms.json()] == ["general", "random"]
 
     created = client.post(
         "/api/rooms",
+        headers=headers,
         json={"name": "Dev Talk", "description": "Engineering chat"},
     )
     assert created.status_code == 201
@@ -110,49 +210,63 @@ def test_rooms_crud_and_conflict(client: TestClient) -> None:
     assert room["name"] == "dev-talk"
     assert room["description"] == "Engineering chat"
 
-    duplicate = client.post("/api/rooms", json={"name": "dev-talk"})
+    duplicate = client.post(
+        "/api/rooms",
+        headers=headers,
+        json={"name": "dev-talk"},
+    )
     assert duplicate.status_code == 409
 
 
 def test_messages_rest_api(client: TestClient) -> None:
-    missing = client.get("/api/rooms/999/messages")
-    assert missing.status_code == 404
+    alice = register_user(client, "alice")
+    headers = auth_headers(alice["access_token"])
+
+    assert client.get("/api/rooms/999/messages", headers=headers).status_code == 404
 
     post_res = client.post(
         "/api/rooms/1/messages",
-        json={"sender": "alice", "content": "Hello from REST!"},
+        headers=headers,
+        json={"content": "Hello from REST!"},
     )
     assert post_res.status_code == 201
     msg = post_res.json()
     assert msg["sender"] == "alice"
+    assert msg["user_id"] == alice["user"]["id"]
     assert msg["content"] == "Hello from REST!"
 
     blank_res = client.post(
         "/api/rooms/1/messages",
-        json={"sender": "alice", "content": "   "},
+        headers=headers,
+        json={"content": "   "},
     )
     assert blank_res.status_code == 422
 
-    history = client.get("/api/rooms/1/messages")
+    history = client.get("/api/rooms/1/messages", headers=headers)
     assert history.status_code == 200
     assert len(history.json()) == 1
     assert history.json()[0]["content"] == "Hello from REST!"
 
 
 def test_websocket_realtime_broadcast_and_persistence(client: TestClient) -> None:
-    with client.websocket_connect("/ws/1?username=alice") as ws_alice:
+    alice = register_user(client, "alice")
+    bob = register_user(client, "bob")
+    alice_token = alice["access_token"]
+    bob_token = bob["access_token"]
+
+    with client.websocket_connect(f"/ws/1?token={alice_token}") as ws_alice:
         alice_join = ws_alice.receive_json()
         assert alice_join["type"] == "presence"
         assert alice_join["action"] == "join"
         assert alice_join["online_users"] == ["alice"]
 
-        with client.websocket_connect("/ws/1?username=bob") as ws_bob:
+        with client.websocket_connect(f"/ws/1?token={bob_token}") as ws_bob:
             bob_join_for_alice = ws_alice.receive_json()
             bob_join_for_bob = ws_bob.receive_json()
             assert bob_join_for_alice["online_users"] == ["alice", "bob"]
             assert bob_join_for_bob["online_users"] == ["alice", "bob"]
 
-            online = client.get("/api/rooms/1/online")
+            online = client.get("/api/rooms/1/online", headers=auth_headers(alice_token))
             assert online.status_code == 200
             assert online.json()["online_users"] == ["alice", "bob"]
 
@@ -169,31 +283,35 @@ def test_websocket_realtime_broadcast_and_persistence(client: TestClient) -> Non
             msg_bob = ws_bob.receive_json()
             assert msg_alice["type"] == "message"
             assert msg_alice["message"]["sender"] == "alice"
+            assert msg_alice["message"]["user_id"] == alice["user"]["id"]
             assert msg_alice["message"]["content"] == "Hey Bob!"
             assert msg_bob == msg_alice
 
-            # REST-created message should also broadcast to WebSocket clients
             rest_res = client.post(
                 "/api/rooms/1/messages",
-                json={"sender": "system-bot", "content": "Announcement"},
+                headers=auth_headers(bob_token),
+                json={"content": "Announcement"},
             )
             assert rest_res.status_code == 201
             assert ws_alice.receive_json()["message"]["content"] == "Announcement"
             assert ws_bob.receive_json()["message"]["content"] == "Announcement"
 
-        # After Bob disconnects, Alice should receive leave presence
         leave_evt = ws_alice.receive_json()
         assert leave_evt["type"] == "presence"
         assert leave_evt["action"] == "leave"
         assert leave_evt["username"] == "bob"
         assert leave_evt["online_users"] == ["alice"]
 
-    # Verify both messages were persisted
-    history = client.get("/api/rooms/1/messages").json()
+    history = client.get("/api/rooms/1/messages", headers=auth_headers(alice_token)).json()
     assert [m["content"] for m in history] == ["Hey Bob!", "Announcement"]
 
 
-def test_websocket_missing_room_closes(client: TestClient) -> None:
-    with client.websocket_connect("/ws/999?username=alice") as ws:
+def test_websocket_rejects_unauthenticated_or_missing_room(client: TestClient) -> None:
+    with client.websocket_connect("/ws/1") as ws:
+        with pytest.raises(Exception):
+            ws.receive_json()
+
+    alice = register_user(client, "alice")
+    with client.websocket_connect(f"/ws/999?token={alice['access_token']}") as ws:
         with pytest.raises(Exception):
             ws.receive_json()

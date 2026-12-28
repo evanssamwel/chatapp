@@ -1,7 +1,9 @@
-const STORAGE_KEY = "chatapp_username";
+const TOKEN_STORAGE_KEY = "chatapp_token";
 
 const state = {
-    username: "",
+    token: "",
+    user: null,
+    authMode: "login",
     rooms: [],
     activeRoom: null,
     socket: null,
@@ -20,7 +22,7 @@ const els = {
     onlineList: document.getElementById("online-list"),
     onlineCount: document.getElementById("online-count"),
     currentUsername: document.getElementById("current-username"),
-    changeUserBtn: document.getElementById("change-user-btn"),
+    signOutBtn: document.getElementById("sign-out-btn"),
     activeRoomName: document.getElementById("active-room-name"),
     activeRoomDescription: document.getElementById("active-room-description"),
     connectionStatus: document.getElementById("connection-status"),
@@ -29,9 +31,16 @@ const els = {
     messageForm: document.getElementById("message-form"),
     messageInput: document.getElementById("message-input"),
     sendBtn: document.getElementById("send-btn"),
-    usernameModal: document.getElementById("username-modal"),
-    usernameForm: document.getElementById("username-form"),
-    usernameInput: document.getElementById("username-input"),
+    authModal: document.getElementById("auth-modal"),
+    tabLogin: document.getElementById("tab-login"),
+    tabRegister: document.getElementById("tab-register"),
+    authModalTitle: document.getElementById("auth-modal-title"),
+    authModalSubtitle: document.getElementById("auth-modal-subtitle"),
+    authForm: document.getElementById("auth-form"),
+    authUsername: document.getElementById("auth-username"),
+    authPassword: document.getElementById("auth-password"),
+    authError: document.getElementById("auth-error"),
+    authSubmitBtn: document.getElementById("auth-submit-btn"),
 };
 
 function formatTime(isoString) {
@@ -39,6 +48,18 @@ function formatTime(isoString) {
     const date = new Date(isoString);
     if (Number.isNaN(date.getTime())) return "";
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+async function apiFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (state.token) {
+        headers.set("Authorization", `Bearer ${state.token}`);
+    }
+    const response = await fetch(url, { ...options, headers });
+    if (response.status === 401 && state.token) {
+        handleSignOut("Session expired. Please sign in again.");
+    }
+    return response;
 }
 
 function setConnectionStatus(statusText, className) {
@@ -57,6 +78,62 @@ function showRoomError(message) {
     }
     els.roomError.textContent = message;
     els.roomError.hidden = false;
+}
+
+function showAuthError(message) {
+    if (!message) {
+        els.authError.hidden = true;
+        els.authError.textContent = "";
+        return;
+    }
+    els.authError.textContent = message;
+    els.authError.hidden = false;
+}
+
+function setAuthMode(mode) {
+    state.authMode = mode;
+    const isLogin = mode === "login";
+    els.tabLogin.classList.toggle("active", isLogin);
+    els.tabLogin.setAttribute("aria-selected", String(isLogin));
+    els.tabRegister.classList.toggle("active", !isLogin);
+    els.tabRegister.setAttribute("aria-selected", String(!isLogin));
+
+    els.authModalTitle.textContent = isLogin ? "Welcome back" : "Create your account";
+    els.authModalSubtitle.textContent = isLogin
+        ? "Sign in to join rooms and sync your messages."
+        : "Pick a unique username and password to get started.";
+    els.authSubmitBtn.textContent = isLogin ? "Sign In" : "Create Account";
+    els.authPassword.autocomplete = isLogin ? "current-password" : "new-password";
+    showAuthError("");
+}
+
+function openAuthModal(errorMessage = "") {
+    els.authModal.hidden = false;
+    showAuthError(errorMessage);
+    setTimeout(() => els.authUsername.focus(), 0);
+}
+
+function closeAuthModal() {
+    els.authModal.hidden = true;
+    els.authPassword.value = "";
+    showAuthError("");
+}
+
+function handleSignOut(notice = "") {
+    closeSocket();
+    state.token = "";
+    state.user = null;
+    state.rooms = [];
+    state.activeRoom = null;
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    els.currentUsername.textContent = "Not signed in";
+    els.roomList.innerHTML = "";
+    els.onlineList.innerHTML = "";
+    els.onlineCount.textContent = "0";
+    els.messages.innerHTML = "";
+    setConnectionStatus("Disconnected", "disconnected");
+    setAuthMode("login");
+    openAuthModal(notice);
 }
 
 function renderRooms() {
@@ -79,6 +156,7 @@ function renderRooms() {
 function renderOnlineUsers(users) {
     els.onlineCount.textContent = String(users.length);
     els.onlineList.innerHTML = "";
+    const myUsername = state.user ? state.user.username : "";
     for (const user of users) {
         const li = document.createElement("li");
         li.className = "online-user";
@@ -88,7 +166,7 @@ function renderOnlineUsers(users) {
         dot.setAttribute("aria-hidden", "true");
 
         const name = document.createElement("span");
-        name.textContent = user === state.username ? `${user} (you)` : user;
+        name.textContent = user === myUsername ? `${user} (you)` : user;
 
         li.appendChild(dot);
         li.appendChild(name);
@@ -121,7 +199,7 @@ function appendMessage(message) {
 
     const row = document.createElement("div");
     row.className = "message-row";
-    if (message.sender === state.username) {
+    if (state.user && message.sender === state.user.username) {
         row.classList.add("own");
     }
 
@@ -170,12 +248,13 @@ function closeSocket() {
 
 function connectWebSocket(room) {
     closeSocket();
+    if (!state.token || !state.user) return;
     state.manualClose = false;
     state.typingUsers.clear();
     renderTypingIndicator();
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const params = new URLSearchParams({ username: state.username });
+    const params = new URLSearchParams({ token: state.token });
     const url = `${protocol}//${window.location.host}/ws/${room.id}?${params}`;
 
     setConnectionStatus("Connecting...", "connecting");
@@ -203,7 +282,7 @@ function connectWebSocket(room) {
             appendMessage(payload.message);
         } else if (payload.type === "presence") {
             renderOnlineUsers(payload.online_users || []);
-            if (payload.username && payload.username !== state.username) {
+            if (payload.username && state.user && payload.username !== state.user.username) {
                 const verb = payload.action === "join" ? "joined" : "left";
                 appendSystemNotice(`${payload.username} ${verb} #${room.name}`);
             }
@@ -217,10 +296,14 @@ function connectWebSocket(room) {
         }
     });
 
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (event) => {
         if (state.socket !== socket) return;
         state.socket = null;
         setConnectionStatus("Disconnected", "disconnected");
+        if (event.code === 4001) {
+            handleSignOut("Session expired. Please sign in again.");
+            return;
+        }
         if (!state.manualClose && state.activeRoom && state.activeRoom.id === room.id) {
             state.reconnectTimer = setTimeout(() => connectWebSocket(room), 2000);
         }
@@ -230,7 +313,7 @@ function connectWebSocket(room) {
 async function loadHistory(room) {
     els.messages.innerHTML = "";
     try {
-        const res = await fetch(`/api/rooms/${room.id}/messages?limit=100`);
+        const res = await apiFetch(`/api/rooms/${room.id}/messages?limit=100`);
         if (!res.ok) throw new Error("Failed to load messages");
         const messages = await res.json();
         if (messages.length === 0) {
@@ -255,14 +338,14 @@ async function selectRoom(room) {
         room.description || `Chatting in #${room.name}`;
     renderRooms();
     await loadHistory(room);
-    if (state.username) {
+    if (state.token && state.user) {
         connectWebSocket(room);
     }
 }
 
 async function loadRooms() {
     try {
-        const res = await fetch("/api/rooms");
+        const res = await apiFetch("/api/rooms");
         if (!res.ok) throw new Error("Failed to load rooms");
         state.rooms = await res.json();
         renderRooms();
@@ -270,7 +353,7 @@ async function loadRooms() {
             await selectRoom(state.rooms[0]);
         }
     } catch {
-        showRoomError("Could not connect to server.");
+        showRoomError("Could not load rooms.");
     }
 }
 
@@ -281,32 +364,45 @@ function sendTypingState(isTyping) {
     state.socket.send(JSON.stringify({ type: "typing", is_typing: isTyping }));
 }
 
-function openUsernameModal(prefill = "") {
-    els.usernameInput.value = prefill;
-    els.usernameModal.hidden = false;
-    setTimeout(() => els.usernameInput.focus(), 0);
-}
+els.tabLogin.addEventListener("click", () => setAuthMode("login"));
+els.tabRegister.addEventListener("click", () => setAuthMode("register"));
 
-function applyUsername(name) {
-    const clean = name.trim().slice(0, 64);
-    if (!clean) return;
-    state.username = clean;
-    localStorage.setItem(STORAGE_KEY, clean);
-    els.currentUsername.textContent = clean;
-    els.usernameModal.hidden = true;
-    if (state.activeRoom) {
-        loadHistory(state.activeRoom).then(() => connectWebSocket(state.activeRoom));
-    }
-}
-
-els.usernameForm.addEventListener("submit", (event) => {
+els.authForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    applyUsername(els.usernameInput.value);
+    showAuthError("");
+
+    const endpoint =
+        state.authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+    const username = els.authUsername.value.trim();
+    const password = els.authPassword.value;
+
+    try {
+        const res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            const detail = Array.isArray(data.detail)
+                ? data.detail[0]?.msg || "Invalid input"
+                : data.detail || "Authentication failed";
+            showAuthError(detail);
+            return;
+        }
+
+        state.token = data.access_token;
+        state.user = data.user;
+        localStorage.setItem(TOKEN_STORAGE_KEY, state.token);
+        els.currentUsername.textContent = state.user.username;
+        closeAuthModal();
+        await loadRooms();
+    } catch {
+        showAuthError("Network error while contacting server.");
+    }
 });
 
-els.changeUserBtn.addEventListener("click", () => {
-    openUsernameModal(state.username);
-});
+els.signOutBtn.addEventListener("click", () => handleSignOut());
 
 els.createRoomForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -315,7 +411,7 @@ els.createRoomForm.addEventListener("submit", async (event) => {
     if (!rawName) return;
 
     try {
-        const res = await fetch("/api/rooms", {
+        const res = await apiFetch("/api/rooms", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: rawName }),
@@ -357,14 +453,28 @@ els.messageForm.addEventListener("submit", (event) => {
 });
 
 async function init() {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved && saved.trim()) {
-        state.username = saved.trim();
-        els.currentUsername.textContent = state.username;
-    } else {
-        openUsernameModal();
+    const savedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (!savedToken) {
+        setAuthMode("login");
+        openAuthModal();
+        return;
     }
-    await loadRooms();
+
+    state.token = savedToken;
+    try {
+        const res = await fetch("/api/auth/me", {
+            headers: { Authorization: `Bearer ${state.token}` },
+        });
+        if (!res.ok) {
+            handleSignOut();
+            return;
+        }
+        state.user = await res.json();
+        els.currentUsername.textContent = state.user.username;
+        await loadRooms();
+    } catch {
+        handleSignOut("Could not reach server.");
+    }
 }
 
 init();
