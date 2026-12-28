@@ -47,9 +47,9 @@
             <div class="user-card">
                 <div class="user-info">
                     <span class="status-dot online" aria-hidden="true"></span>
-                    <span id="current-username" class="username-label">anonymous</span>
+                    <span id="current-username" class="username-label">Not signed in</span>
                 </div>
-                <button id="change-user-btn" type="button" class="ghost-btn">Change</button>
+                <button id="sign-out-btn" type="button" class="ghost-btn">Sign out</button>
             </div>
         </aside>
 
@@ -82,20 +82,35 @@
         </main>
     </div>
 
-    <div id="username-modal" class="modal-backdrop" hidden>
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-            <h2 id="modal-title">Choose a display name</h2>
-            <p class="modal-subtitle">Pick the name others will see in the chat rooms.</p>
-            <form id="username-form" class="modal-form">
+    <div id="auth-modal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+            <div class="auth-tabs" role="tablist">
+                <button id="tab-login" type="button" class="auth-tab active" role="tab" aria-selected="true">Sign In</button>
+                <button id="tab-register" type="button" class="auth-tab" role="tab" aria-selected="false">Create Account</button>
+            </div>
+            <h2 id="auth-modal-title">Welcome back</h2>
+            <p id="auth-modal-subtitle" class="modal-subtitle">Sign in to join rooms and sync your messages.</p>
+            <form id="auth-form" class="modal-form">
                 <input
-                    id="username-input"
+                    id="auth-username"
                     type="text"
-                    placeholder="e.g. evans"
-                    maxlength="64"
-                    autocomplete="off"
+                    placeholder="Username (letters, numbers, _ or -)"
+                    minlength="2"
+                    maxlength="32"
+                    autocomplete="username"
                     required
                 >
-                <button type="submit">Join Chat</button>
+                <input
+                    id="auth-password"
+                    type="password"
+                    placeholder="Password (min 6 characters)"
+                    minlength="6"
+                    maxlength="128"
+                    autocomplete="current-password"
+                    required
+                >
+                <p id="auth-error" class="inline-error" role="alert" hidden></p>
+                <button id="auth-submit-btn" type="submit">Sign In</button>
             </form>
         </div>
     </div>

@@ -475,6 +475,33 @@ body {
     margin-bottom: 6px;
 }
 
+.auth-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 4px;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-input);
+    margin-bottom: 18px;
+}
+
+.auth-tab {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.auth-tab.active {
+    background-color: var(--accent);
+    color: white;
+}
+
 .modal-subtitle {
     font-size: 13px;
     color: var(--text-secondary);
