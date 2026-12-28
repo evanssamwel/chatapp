@@ -1,3 +1,6 @@
+import mimetypes
+import re
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -45,11 +48,27 @@ from app.schemas import (
     RoomCreate,
     RoomOut,
     RoomReadRequest,
+    UploadOut,
     UserOut,
 )
 from app.ws import ConnectionManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+DEFAULT_UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".pdf",
+    ".txt",
+    ".csv",
+    ".json",
+    ".zip",
+}
+SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -141,14 +160,33 @@ def _ensure_room_access(room_id: int, user_id: int, db: ChatRepository) -> dict:
     return room
 
 
-def create_app(repository: ChatRepository | None = None) -> FastAPI:
+def _validate_reply_target(
+    room_id: int, reply_to_id: int | None, db: ChatRepository
+) -> None:
+    if reply_to_id is None:
+        return
+    parent = db.get_message(reply_to_id)
+    if parent is None or parent["room_id"] != room_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Replied message does not exist in this room",
+        )
+
+
+def create_app(
+    repository: ChatRepository | None = None,
+    upload_dir: Path | None = None,
+) -> FastAPI:
     repo = repository or PostgresRepository(settings.database_url)
     ws_manager = ConnectionManager()
+    resolved_upload_dir = (upload_dir or DEFAULT_UPLOAD_DIR).resolve()
+    resolved_upload_dir.mkdir(parents=True, exist_ok=True)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.repo = repo
         application.state.ws_manager = ws_manager
+        application.state.upload_dir = resolved_upload_dir
         repo.open()
         repo.init_schema()
         try:
@@ -159,13 +197,17 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     application = FastAPI(
         title="OnlineChat",
         description="Simple real-time chat app built with FastAPI, WebSockets, and PostgreSQL.",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=lifespan,
     )
     application.state.repo = repo
     application.state.ws_manager = ws_manager
+    application.state.upload_dir = resolved_upload_dir
 
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    application.mount(
+        "/uploads", StaticFiles(directory=resolved_upload_dir), name="uploads"
+    )
 
     @application.get("/health")
     def health_check(db: ChatRepository = Depends(get_repo)) -> dict[str, str]:
@@ -349,6 +391,54 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         return receipt
 
     @application.post(
+        "/api/uploads",
+        response_model=UploadOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def upload_file(
+        request: Request,
+        filename: str = Query(..., min_length=1, max_length=255),
+        _: dict = Depends(get_current_user),
+    ) -> dict:
+        clean_name = SAFE_FILENAME_RE.sub("_", Path(filename).name).strip()
+        ext = Path(clean_name).suffix.lower()
+        if not clean_name or ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported file type",
+            )
+
+        body = await request.body()
+        if not body:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded file is empty",
+            )
+        if len(body) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="File exceeds 5 MB limit",
+            )
+
+        stored_name = f"{uuid.uuid4().hex}{ext}"
+        target_path = request.app.state.upload_dir / stored_name
+        await run_in_threadpool(target_path.write_bytes, body)
+
+        guessed_type, _ = mimetypes.guess_type(clean_name)
+        header_type = request.headers.get("content-type", "").split(";")[0].strip()
+        content_type = (
+            guessed_type
+            or (header_type if header_type and header_type != "application/octet-stream" else None)
+            or "application/octet-stream"
+        )
+        return {
+            "url": f"/uploads/{stored_name}",
+            "name": clean_name,
+            "content_type": content_type,
+            "size": len(body),
+        }
+
+    @application.post(
         "/api/rooms/{room_id}/messages",
         response_model=MessageOut,
         status_code=status.HTTP_201_CREATED,
@@ -363,12 +453,17 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         room = await run_in_threadpool(
             _ensure_room_access, room_id, current_user["id"], db
         )
+        await run_in_threadpool(_validate_reply_target, room_id, payload.reply_to_id, db)
         saved = await run_in_threadpool(
             db.create_message,
             room_id,
             current_user["username"],
             payload.content,
             current_user["id"],
+            payload.reply_to_id,
+            payload.attachment_url,
+            payload.attachment_name,
+            payload.attachment_type,
         )
         await _broadcast_new_message(room, saved, current_user["id"], db, manager)
         return saved
@@ -577,7 +672,12 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                     continue
 
                 raw_content = str(data.get("content", "")).strip()
-                if not raw_content:
+                raw_reply_to = data.get("reply_to_id")
+                attachment_url = data.get("attachment_url")
+                attachment_name = data.get("attachment_name")
+                attachment_type = data.get("attachment_type")
+
+                if not raw_content and not attachment_url:
                     await websocket.send_json(
                         {"type": "error", "detail": "Message cannot be empty"}
                     )
@@ -592,12 +692,33 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                     )
                     continue
 
+                if attachment_url is not None and not str(attachment_url).startswith("/uploads/"):
+                    await websocket.send_json(
+                        {"type": "error", "detail": "Invalid attachment URL"}
+                    )
+                    continue
+
+                reply_to_id: int | None = None
+                if raw_reply_to is not None:
+                    try:
+                        reply_to_id = int(raw_reply_to)
+                    except (TypeError, ValueError):
+                        reply_to_id = None
+                    if reply_to_id is not None:
+                        parent = await run_in_threadpool(db.get_message, reply_to_id)
+                        if parent is None or parent["room_id"] != room_id:
+                            reply_to_id = None
+
                 saved = await run_in_threadpool(
                     db.create_message,
                     room_id,
                     username,
                     raw_content,
                     user_id,
+                    reply_to_id,
+                    str(attachment_url) if attachment_url else None,
+                    str(attachment_name)[:255] if attachment_name else None,
+                    str(attachment_type)[:100] if attachment_type else None,
                 )
                 await _broadcast_new_message(room, saved, user_id, db, manager)
         except WebSocketDisconnect:
