@@ -1,5 +1,35 @@
+import re
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
+
+USERNAME_PATTERN = re.compile(r"^[a-z0-9_-]{2,32}$")
+
+
+class AuthCredentials(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: str = Field(..., min_length=6, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not USERNAME_PATTERN.match(cleaned):
+            raise ValueError(
+                "Username must be 2-32 chars using letters, numbers, '_' or '-'"
+            )
+        return cleaned
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    created_at: datetime
+
+
+class AuthTokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
 
 
 class RoomCreate(BaseModel):
@@ -28,21 +58,21 @@ class RoomOut(BaseModel):
 
 
 class MessageCreate(BaseModel):
-    sender: str = Field(..., min_length=1, max_length=64)
     content: str = Field(..., min_length=1, max_length=2000)
 
-    @field_validator("sender", "content")
+    @field_validator("content")
     @classmethod
     def strip_non_empty(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("Field cannot be blank")
+            raise ValueError("Message cannot be blank")
         return cleaned
 
 
 class MessageOut(BaseModel):
     id: int
     room_id: int
+    user_id: int | None = None
     sender: str
     content: str
     created_at: datetime
