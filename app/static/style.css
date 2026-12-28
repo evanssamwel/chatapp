@@ -85,8 +85,12 @@ body {
 .sidebar-section {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     min-height: 0;
+}
+
+.sidebar-section:not(.online-section) .room-list {
+    max-height: 150px;
 }
 
 .online-section {
