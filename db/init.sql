@@ -20,7 +20,9 @@ ALTER TABLE rooms
 ALTER TABLE rooms
     ADD COLUMN IF NOT EXISTS dm_key VARCHAR(128);
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_dm_key
+DROP INDEX IF EXISTS idx_rooms_dm_key;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_dm_key_unique
     ON rooms (dm_key);
 
 CREATE TABLE IF NOT EXISTS room_members (
