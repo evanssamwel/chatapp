@@ -251,6 +251,25 @@ class InMemoryRepository:
             for emoji, users in grouped.items()
         ]
 
+    def _hydrate(self, message: dict[str, Any]) -> dict[str, Any]:
+        reply_to = None
+        if message.get("reply_to_id"):
+            parent = next(
+                (m for m in self._messages if m["id"] == message["reply_to_id"]), None
+            )
+            if parent is not None:
+                reply_to = {
+                    "id": parent["id"],
+                    "sender": parent["sender"],
+                    "content": parent["content"],
+                    "attachment_name": parent.get("attachment_name"),
+                }
+        return {
+            **message,
+            "reply_to": reply_to,
+            "reactions": self._reactions_for(message["id"]),
+        }
+
     def list_messages(
         self,
         room_id: int,
@@ -268,16 +287,14 @@ class InMemoryRepository:
                 for m in room_messages
                 if cleaned_query in m["content"].lower()
                 or cleaned_query in m["sender"].lower()
+                or cleaned_query in (m.get("attachment_name") or "").lower()
             ]
-        return [
-            {**m, "reactions": self._reactions_for(m["id"])}
-            for m in room_messages[-limit:]
-        ]
+        return [self._hydrate(m) for m in room_messages[-limit:]]
 
     def get_message(self, message_id: int) -> dict[str, Any] | None:
         for msg in self._messages:
             if msg["id"] == message_id:
-                return {**msg, "reactions": self._reactions_for(msg["id"])}
+                return self._hydrate(msg)
         return None
 
     def create_message(
@@ -286,6 +303,10 @@ class InMemoryRepository:
         sender: str,
         content: str,
         user_id: int | None = None,
+        reply_to_id: int | None = None,
+        attachment_url: str | None = None,
+        attachment_name: str | None = None,
+        attachment_type: str | None = None,
     ) -> dict[str, Any]:
         self._msg_seq += 1
         message = {
@@ -294,18 +315,22 @@ class InMemoryRepository:
             "user_id": user_id,
             "sender": sender,
             "content": content,
+            "reply_to_id": reply_to_id,
+            "attachment_url": attachment_url,
+            "attachment_name": attachment_name,
+            "attachment_type": attachment_type,
             "edited_at": None,
             "created_at": datetime.now(timezone.utc),
         }
         self._messages.append(message)
-        return {**message, "reactions": []}
+        return self._hydrate(message)
 
     def update_message(self, message_id: int, content: str) -> dict[str, Any] | None:
         for msg in self._messages:
             if msg["id"] == message_id:
                 msg["content"] = content
                 msg["edited_at"] = datetime.now(timezone.utc)
-                return {**msg, "reactions": self._reactions_for(msg["id"])}
+                return self._hydrate(msg)
         return None
 
     def delete_message(self, message_id: int) -> bool:
@@ -328,8 +353,8 @@ class InMemoryRepository:
 
 
 @pytest.fixture
-def client() -> TestClient:
-    app = create_app(repository=InMemoryRepository())
+def client(tmp_path) -> TestClient:
+    app = create_app(repository=InMemoryRepository(), upload_dir=tmp_path / "uploads")
     with TestClient(app) as test_client:
         yield test_client
 
@@ -764,3 +789,74 @@ def test_unread_counts_read_receipts_and_user_notifications(client: TestClient) 
             assert client.get("/api/dms", headers=bob_h).json()[0]["unread_count"] == 0
             reads = client.get(f"/api/rooms/{dm_id}/reads", headers=alice_h).json()
             assert {r["username"] for r in reads} == {"alice", "bob"}
+
+
+def test_quote_replies_and_file_attachments(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    bob = register_user(client, "bob")
+    alice_h = auth_headers(alice["access_token"])
+    bob_h = auth_headers(bob["access_token"])
+
+    # Unsupported extension rejected
+    bad_upload = client.post(
+        "/api/uploads?filename=script.exe",
+        headers=alice_h,
+        content=b"MZ...",
+    )
+    assert bad_upload.status_code == 400
+
+    # Upload a valid text file
+    upload = client.post(
+        "/api/uploads?filename=notes.txt",
+        headers={**alice_h, "Content-Type": "text/plain"},
+        content=b"Meeting notes",
+    )
+    assert upload.status_code == 201
+    file_meta = upload.json()
+    assert file_meta["url"].startswith("/uploads/")
+    assert file_meta["name"] == "notes.txt"
+    assert file_meta["size"] == len(b"Meeting notes")
+
+    # Uploaded file is downloadable
+    fetched = client.get(file_meta["url"])
+    assert fetched.status_code == 200
+    assert fetched.content == b"Meeting notes"
+
+    # Send an attachment-only message (empty content)
+    att_msg = client.post(
+        "/api/rooms/1/messages",
+        headers=alice_h,
+        json={
+            "content": "",
+            "attachment_url": file_meta["url"],
+            "attachment_name": file_meta["name"],
+            "attachment_type": file_meta["content_type"],
+        },
+    )
+    assert att_msg.status_code == 201
+    parent_id = att_msg.json()["id"]
+    assert att_msg.json()["attachment_name"] == "notes.txt"
+
+    # Replying across rooms is rejected
+    cross_room = client.post(
+        "/api/rooms/2/messages",
+        headers=bob_h,
+        json={"content": "Wrong room reply", "reply_to_id": parent_id},
+    )
+    assert cross_room.status_code == 400
+
+    # Valid reply in the same room hydrates reply_to preview
+    reply = client.post(
+        "/api/rooms/1/messages",
+        headers=bob_h,
+        json={"content": "Got the notes!", "reply_to_id": parent_id},
+    )
+    assert reply.status_code == 201
+    reply_data = reply.json()
+    assert reply_data["reply_to_id"] == parent_id
+    assert reply_data["reply_to"] == {
+        "id": parent_id,
+        "sender": "alice",
+        "content": "",
+        "attachment_name": "notes.txt",
+    }
