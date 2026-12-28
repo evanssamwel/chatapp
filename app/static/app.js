@@ -1,5 +1,15 @@
 const TOKEN_STORAGE_KEY = "chatapp_token";
 const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥"];
+const AVATAR_SWATCHES = [
+    "#3b82f6",
+    "#8b5cf6",
+    "#ec4899",
+    "#10b981",
+    "#f59e0b",
+    "#06b6d4",
+    "#ef4444",
+    "#6366f1",
+];
 const PAGE_SIZE = 50;
 
 const state = {
@@ -8,6 +18,9 @@ const state = {
     authMode: "login",
     rooms: [],
     dms: [],
+    usersByName: {},
+    onlineUsernames: new Set(),
+    selectedProfileColor: "#3b82f6",
     activeRoom: null,
     oldestMessageId: null,
     hasMoreMessages: false,
@@ -39,7 +52,16 @@ const els = {
     onlineList: document.getElementById("online-list"),
     onlineCount: document.getElementById("online-count"),
     currentUsername: document.getElementById("current-username"),
+    currentUserAvatar: document.getElementById("current-user-avatar"),
+    currentUserBio: document.getElementById("current-user-bio"),
+    editProfileBtn: document.getElementById("edit-profile-btn"),
     signOutBtn: document.getElementById("sign-out-btn"),
+    profileModal: document.getElementById("profile-modal"),
+    profileForm: document.getElementById("profile-form"),
+    profileBioInput: document.getElementById("profile-bio-input"),
+    colorSwatches: document.getElementById("color-swatches"),
+    profileError: document.getElementById("profile-error"),
+    cancelProfileBtn: document.getElementById("cancel-profile-btn"),
     activeRoomName: document.getElementById("active-room-name"),
     activeRoomDescription: document.getElementById("active-room-description"),
     searchInput: document.getElementById("search-input"),
@@ -194,6 +216,85 @@ function closeAuthModal() {
     showAuthError("");
 }
 
+function getUserAvatarColor(username) {
+    if (state.user && state.user.username === username && state.user.avatar_color) {
+        return state.user.avatar_color;
+    }
+    const profile = state.usersByName[username];
+    if (profile && profile.avatar_color) {
+        return profile.avatar_color;
+    }
+    let hash = 0;
+    for (let i = 0; i < (username || "").length; i += 1) {
+        hash += username.charCodeAt(i);
+    }
+    return AVATAR_SWATCHES[hash % AVATAR_SWATCHES.length];
+}
+
+function renderCurrentUserCard() {
+    if (!state.user) {
+        els.currentUsername.textContent = "Not signed in";
+        els.currentUserAvatar.textContent = "?";
+        els.currentUserAvatar.style.backgroundColor = "#334155";
+        els.currentUserBio.textContent = "Sign in to chat";
+        return;
+    }
+    els.currentUsername.textContent = state.user.username;
+    els.currentUserAvatar.textContent = state.user.username.slice(0, 1).toUpperCase();
+    els.currentUserAvatar.style.backgroundColor =
+        state.user.avatar_color || getUserAvatarColor(state.user.username);
+    els.currentUserBio.textContent = state.user.bio || "Set a status...";
+}
+
+function renderColorSwatches() {
+    els.colorSwatches.innerHTML = "";
+    for (const color of AVATAR_SWATCHES) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "color-swatch";
+        if (state.selectedProfileColor === color) {
+            btn.classList.add("selected");
+        }
+        btn.style.backgroundColor = color;
+        btn.setAttribute("aria-label", `Select color ${color}`);
+        btn.addEventListener("click", () => {
+            state.selectedProfileColor = color;
+            renderColorSwatches();
+        });
+        els.colorSwatches.appendChild(btn);
+    }
+}
+
+function openProfileModal() {
+    if (!state.user) return;
+    els.profileBioInput.value = state.user.bio || "";
+    state.selectedProfileColor =
+        state.user.avatar_color || getUserAvatarColor(state.user.username);
+    els.profileError.hidden = true;
+    els.profileError.textContent = "";
+    renderColorSwatches();
+    els.profileModal.hidden = false;
+    setTimeout(() => els.profileBioInput.focus(), 0);
+}
+
+function updateActiveRoomHeader() {
+    const room = state.activeRoom;
+    if (!room) return;
+    els.activeRoomName.textContent = getRoomLabel(room);
+    if (room.is_dm && room.other_user) {
+        const other =
+            state.usersByName[room.other_user.username] || room.other_user;
+        const isOnline = state.onlineUsernames.has(other.username);
+        const statusWord = isOnline ? "Online" : "Offline";
+        els.activeRoomDescription.textContent = other.bio
+            ? `${statusWord} • ${other.bio}`
+            : `${statusWord} • Private direct message`;
+    } else {
+        els.activeRoomDescription.textContent =
+            room.description || `Chatting in #${room.name}`;
+    }
+}
+
 function handleSignOut(notice = "") {
     closeSocket();
     closeUserSocket();
@@ -201,11 +302,13 @@ function handleSignOut(notice = "") {
     state.user = null;
     state.rooms = [];
     state.dms = [];
+    state.usersByName = {};
+    state.onlineUsernames = new Set();
     state.activeRoom = null;
     state.roomReads = {};
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     document.title = "OnlineChat";
-    els.currentUsername.textContent = "Not signed in";
+    renderCurrentUserCard();
     els.roomList.innerHTML = "";
     els.dmList.innerHTML = "";
     els.usersDatalist.innerHTML = "";
@@ -299,12 +402,26 @@ function renderDms() {
             button.classList.add("active");
         }
 
+        const otherName = dm.other_user.username;
+        const isOnline = state.onlineUsernames.has(otherName);
+        const avatar = document.createElement("span");
+        avatar.className = "avatar avatar-sm";
+        avatar.style.backgroundColor =
+            dm.other_user.avatar_color || getUserAvatarColor(otherName);
+        avatar.textContent = otherName.slice(0, 1).toUpperCase();
+
+        const dot = document.createElement("span");
+        dot.className = `avatar-dot status-dot ${isOnline ? "online" : "offline"}`;
+        dot.title = isOnline ? "Online" : "Offline";
+        avatar.appendChild(dot);
+        button.appendChild(avatar);
+
         const main = document.createElement("span");
         main.className = "room-item-main";
 
         const title = document.createElement("span");
         title.className = "room-item-title";
-        title.textContent = `@ ${dm.other_user.username}`;
+        title.textContent = otherName;
         main.appendChild(title);
 
         if (dm.last_message && dm.last_message.content) {
@@ -499,6 +616,11 @@ function createMessageElement(message) {
     const meta = document.createElement("div");
     meta.className = "message-meta";
 
+    const avatar = document.createElement("span");
+    avatar.className = "avatar avatar-xs";
+    avatar.style.backgroundColor = getUserAvatarColor(message.sender);
+    avatar.textContent = (message.sender || "?").slice(0, 1).toUpperCase();
+
     const sender = document.createElement("span");
     sender.className = "message-sender";
     sender.textContent = message.sender;
@@ -507,6 +629,7 @@ function createMessageElement(message) {
     time.className = "message-time";
     time.textContent = formatTime(message.created_at);
 
+    meta.appendChild(avatar);
     meta.appendChild(sender);
     meta.appendChild(time);
 
@@ -827,6 +950,10 @@ function connectUserSocket() {
         }
         if (payload.type === "room_activity") {
             handleRoomActivity(payload);
+        } else if (payload.type === "global_presence") {
+            state.onlineUsernames = new Set(payload.online_usernames || []);
+            renderDms();
+            updateActiveRoomHeader();
         }
     });
 
@@ -1020,10 +1147,7 @@ async function selectRoom(room) {
     setReplyTarget(null);
     setPendingAttachment(null);
     showComposerError("");
-    els.activeRoomName.textContent = getRoomLabel(room);
-    els.activeRoomDescription.textContent = room.is_dm && room.other_user
-        ? `Private direct message with @${room.other_user.username}`
-        : room.description || `Chatting in #${room.name}`;
+    updateActiveRoomHeader();
     renderRooms();
     renderDms();
     await loadHistory(room);
@@ -1039,13 +1163,17 @@ async function loadUsersDirectory() {
         const res = await apiFetch("/api/users");
         if (!res.ok) return;
         const users = await res.json();
+        state.usersByName = {};
         els.usersDatalist.innerHTML = "";
         for (const user of users) {
+            state.usersByName[user.username] = user;
             if (state.user && user.id === state.user.id) continue;
             const option = document.createElement("option");
             option.value = user.username;
             els.usersDatalist.appendChild(option);
         }
+        renderDms();
+        updateActiveRoomHeader();
     } catch {
         // Optional helper list; ignore transient errors
     }
@@ -1118,7 +1246,7 @@ els.authForm.addEventListener("submit", async (event) => {
         state.token = data.access_token;
         state.user = data.user;
         localStorage.setItem(TOKEN_STORAGE_KEY, state.token);
-        els.currentUsername.textContent = state.user.username;
+        renderCurrentUserCard();
         closeAuthModal();
         await loadWorkspace();
     } catch {
@@ -1127,6 +1255,38 @@ els.authForm.addEventListener("submit", async (event) => {
 });
 
 els.signOutBtn.addEventListener("click", () => handleSignOut());
+els.editProfileBtn.addEventListener("click", () => openProfileModal());
+els.cancelProfileBtn.addEventListener("click", () => {
+    els.profileModal.hidden = true;
+});
+
+els.profileForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    els.profileError.hidden = true;
+    try {
+        const res = await apiFetch("/api/auth/me", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                bio: els.profileBioInput.value.trim(),
+                avatar_color: state.selectedProfileColor,
+            }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            els.profileError.textContent = data.detail || "Could not update profile";
+            els.profileError.hidden = false;
+            return;
+        }
+        state.user = data;
+        state.usersByName[data.username] = data;
+        renderCurrentUserCard();
+        els.profileModal.hidden = true;
+    } catch {
+        els.profileError.textContent = "Network error while saving profile";
+        els.profileError.hidden = false;
+    }
+});
 
 els.createRoomForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1290,7 +1450,7 @@ async function init() {
             return;
         }
         state.user = await res.json();
-        els.currentUsername.textContent = state.user.username;
+        renderCurrentUserCard();
         await loadWorkspace();
     } catch {
         handleSignOut("Could not reach server.");

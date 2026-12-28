@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 USERNAME_PATTERN = re.compile(r"^[a-z0-9_-]{2,32}$")
+HEX_COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 class AuthCredentials(BaseModel):
@@ -23,7 +24,29 @@ class AuthCredentials(BaseModel):
 class UserOut(BaseModel):
     id: int
     username: str
+    bio: str = ""
+    avatar_color: str = "#3b82f6"
     created_at: datetime
+
+
+class ProfileUpdate(BaseModel):
+    bio: str | None = Field(default=None, max_length=160)
+    avatar_color: str | None = Field(default=None, max_length=16)
+
+    @field_validator("bio")
+    @classmethod
+    def strip_bio(cls, value: str | None) -> str | None:
+        return value.strip() if value is not None else None
+
+    @field_validator("avatar_color")
+    @classmethod
+    def validate_color(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not HEX_COLOR_PATTERN.match(cleaned):
+            raise ValueError("Avatar color must be a 6-digit hex color like #3b82f6")
+        return cleaned.lower()
 
 
 class AuthTokenOut(BaseModel):
@@ -79,6 +102,8 @@ class DMCreate(BaseModel):
 class DMUserSummary(BaseModel):
     id: int
     username: str
+    bio: str = ""
+    avatar_color: str = "#3b82f6"
 
 
 class DMRoomOut(BaseModel):

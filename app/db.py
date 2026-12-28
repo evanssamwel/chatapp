@@ -7,6 +7,20 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "db" / "init.sql"
+AVATAR_PALETTE = [
+    "#3b82f6",
+    "#8b5cf6",
+    "#ec4899",
+    "#10b981",
+    "#f59e0b",
+    "#06b6d4",
+    "#ef4444",
+    "#6366f1",
+]
+
+
+def default_avatar_color(username: str) -> str:
+    return AVATAR_PALETTE[sum(ord(ch) for ch in username) % len(AVATAR_PALETTE)]
 
 
 class RoomAlreadyExistsError(Exception):
@@ -25,6 +39,9 @@ class ChatRepository(Protocol):
     def create_user(self, username: str, password_hash: str) -> dict[str, Any]: ...
     def get_user_by_username(self, username: str) -> dict[str, Any] | None: ...
     def get_user_by_id(self, user_id: int) -> dict[str, Any] | None: ...
+    def update_user_profile(
+        self, user_id: int, bio: str | None = None, avatar_color: str | None = None
+    ) -> dict[str, Any] | None: ...
     def list_users(self) -> list[dict[str, Any]]: ...
     def list_rooms(self, user_id: int | None = None) -> list[dict[str, Any]]: ...
     def get_room(self, room_id: int) -> dict[str, Any] | None: ...
@@ -115,16 +132,17 @@ class PostgresRepository:
 
     def create_user(self, username: str, password_hash: str) -> dict[str, Any]:
         pool = self._require_pool()
+        color = default_avatar_color(username)
         try:
             with pool.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO users (username, password_hash)
-                        VALUES (%s, %s)
-                        RETURNING id, username, created_at
+                        INSERT INTO users (username, password_hash, avatar_color)
+                        VALUES (%s, %s, %s)
+                        RETURNING id, username, bio, avatar_color, created_at
                         """,
-                        (username, password_hash),
+                        (username, password_hash, color),
                     )
                     user = cur.fetchone()
                 conn.commit()
@@ -141,7 +159,7 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, username, password_hash, created_at
+                    SELECT id, username, password_hash, bio, avatar_color, created_at
                     FROM users
                     WHERE username = %s
                     """,
@@ -155,7 +173,7 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, username, created_at
+                    SELECT id, username, bio, avatar_color, created_at
                     FROM users
                     WHERE id = %s
                     """,
@@ -163,13 +181,44 @@ class PostgresRepository:
                 )
                 return cur.fetchone()
 
+    def update_user_profile(
+        self, user_id: int, bio: str | None = None, avatar_color: str | None = None
+    ) -> dict[str, Any] | None:
+        updates: list[str] = []
+        params: list[Any] = []
+        if bio is not None:
+            updates.append("bio = %s")
+            params.append(bio)
+        if avatar_color is not None:
+            updates.append("avatar_color = %s")
+            params.append(avatar_color)
+        if not updates:
+            return self.get_user_by_id(user_id)
+
+        params.append(user_id)
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    UPDATE users
+                    SET {", ".join(updates)}
+                    WHERE id = %s
+                    RETURNING id, username, bio, avatar_color, created_at
+                    """,
+                    tuple(params),
+                )
+                user = cur.fetchone()
+            conn.commit()
+            return user
+
     def list_users(self) -> list[dict[str, Any]]:
         pool = self._require_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, username, created_at
+                    SELECT id, username, bio, avatar_color, created_at
                     FROM users
                     ORDER BY username ASC
                     """
@@ -349,7 +398,7 @@ class PostgresRepository:
                     (room["id"], current_user_id, room["id"], other_user_id),
                 )
                 cur.execute(
-                    "SELECT id, username FROM users WHERE id = %s",
+                    "SELECT id, username, bio, avatar_color FROM users WHERE id = %s",
                     (other_user_id,),
                 )
                 other_user = cur.fetchone()
@@ -379,7 +428,9 @@ class PostgresRepository:
                         r.is_dm,
                         r.created_at,
                         u.id AS other_id,
-                        u.username AS other_username
+                        u.username AS other_username,
+                        u.bio AS other_bio,
+                        u.avatar_color AS other_avatar_color
                     FROM rooms r
                     JOIN room_members rm_me
                         ON rm_me.room_id = r.id AND rm_me.user_id = %s
@@ -402,6 +453,8 @@ class PostgresRepository:
                         "other_user": {
                             "id": row["other_id"],
                             "username": row["other_username"],
+                            "bio": row["other_bio"],
+                            "avatar_color": row["other_avatar_color"],
                         },
                     }
                     for row in rows

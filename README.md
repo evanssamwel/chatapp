@@ -1,15 +1,16 @@
 # OnlineChat
 
-A simple real-time chat application built with **FastAPI**, **WebSockets**, **PostgreSQL**, and vanilla **HTML/CSS/JS**.
+A real-time chat application built with **FastAPI**, **WebSockets**, **PostgreSQL**, and vanilla **HTML/CSS/JS**.
 
 ## Features
 
-- **User accounts & auth**: Registration, login, `scrypt` password hashing, and signed HS256 bearer tokens
-- **Public rooms & private 1-on-1 DMs**: Create/switch rooms (`#general`, `#random`) and start private DMs (`@username`) with room-level access control
-- **Real-time messaging**: Live room chat, online user presence, and typing indicators over WebSockets (`/ws/{room_id}`)
+- **User accounts & profiles**: Registration, login, `scrypt` password hashing, HS256 bearer tokens, colored avatars, and editable status bios
+- **Public rooms & private 1-on-1 DMs**: Create/switch rooms (`#general`, `#random`) and text other users directly (`@username`) with room-level access control
+- **Live notifications & read receipts**: Global user WebSocket (`/ws/user`) for instant incoming DM alerts, unread count badges, last-message previews, toast notifications, global online dots, and **✓✓ Seen** read receipts
+- **Quote replies & attachments**: Reply directly to any message (click quoted bubble to jump to original) and upload images or files (`📎`, up to 5 MB) with inline image previews
 - **Message interactions**: Live emoji reactions (toggleable with counts), inline message editing with `(edited)` indicator, and message deletion
-- **Search & pagination**: Case-insensitive room message search (`?q=...`) and cursor pagination (`?before_id=...`) with "Load older messages"
-- **PostgreSQL persistence**: Connection pooling via `psycopg_pool` and automatic idempotent schema setup from `db/init.sql`
+- **Search & pagination**: Case-insensitive room search (`?q=...`) and cursor pagination (`?before_id=...`) with **Load older messages**
+- **PostgreSQL persistence**: Connection pooling via `psycopg_pool` and automatic idempotent schema migrations from `db/init.sql`
 
 ## Project Structure
 
@@ -19,9 +20,9 @@ chatapp/
 │   ├── auth.py            # scrypt password hashing & HS256 JWT helpers
 │   ├── config.py          # Environment-based configuration
 │   ├── db.py              # PostgreSQL connection pool & repository layer
-│   ├── main.py            # FastAPI app, REST endpoints & WebSocket handler
+│   ├── main.py            # FastAPI app, REST endpoints & WebSocket handlers
 │   ├── schemas.py         # Pydantic request/response models
-│   ├── ws.py              # Room-scoped WebSocket connection manager
+│   ├── ws.py              # Room-scoped & user-scoped WebSocket manager
 │   └── static/            # Vanilla HTML/CSS/JS frontend
 ├── db/
 │   └── init.sql           # PostgreSQL schema & default seed rooms
@@ -53,15 +54,13 @@ cp .env.example .env
 docker compose up -d
 ```
 
-This starts PostgreSQL 16 on port `5432` and initializes `users`, `rooms`, `room_members`, `messages`, and `message_reactions` from `db/init.sql`.
-
 ### 4. Run the development server
 
 ```bash
-uvicorn app.main:app --reload
+.venv/bin/uvicorn app.main:app --reload
 ```
 
-Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in two browser tabs, register two accounts, and chat in real time.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in a normal window and an incognito window, register two accounts, and text each other in real time.
 
 ## Running Tests
 
@@ -76,16 +75,15 @@ Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in two browser tabs, re
 | `GET` | `/health` | App & PostgreSQL health check |
 | `POST` | `/api/auth/register` | Register a new account and return a bearer token |
 | `POST` | `/api/auth/login` | Sign in and return a bearer token |
-| `GET` | `/api/auth/me` | Return the currently authenticated user |
+| `GET` / `PATCH` | `/api/auth/me` | View or update your profile (bio & avatar color) |
 | `GET` | `/api/users` | List registered users |
-| `GET` | `/api/rooms` | List public chat rooms |
-| `POST` | `/api/rooms` | Create a new public chat room |
-| `GET` | `/api/dms` | List the current user's direct message threads |
-| `POST` | `/api/dms` | Start or open a private 1-on-1 DM with another user |
-| `GET` | `/api/rooms/{room_id}/messages` | Fetch messages (`limit`, `before_id`, `q` search) |
-| `POST` | `/api/rooms/{room_id}/messages` | Persist & broadcast a new message |
+| `GET` / `POST` | `/api/rooms` | List public rooms (with unread counts) or create one |
+| `GET` / `POST` | `/api/dms` | List your DM threads or start a private 1-on-1 DM |
+| `GET` / `POST` | `/api/rooms/{room_id}/messages` | Fetch (`limit`, `before_id`, `q`) or send messages (with replies/attachments) |
+| `GET` / `POST` | `/api/rooms/{room_id}/reads` / `/read` | Fetch or update read receipts (`✓✓ Seen`) |
 | `GET` | `/api/rooms/{room_id}/online` | List active users in a room |
-| `PATCH` | `/api/messages/{message_id}` | Edit your own message & broadcast update |
-| `DELETE` | `/api/messages/{message_id}` | Delete your own message & broadcast removal |
-| `POST` | `/api/messages/{message_id}/reactions` | Toggle an emoji reaction & broadcast update |
-| `WS` | `/ws/{room_id}?token=...` | Authenticated real-time room chat, presence & typing |
+| `POST` | `/api/uploads?filename=...` | Upload an image or file attachment (max 5 MB) |
+| `PATCH` / `DELETE` | `/api/messages/{message_id}` | Edit or delete your own message in real time |
+| `POST` | `/api/messages/{message_id}/reactions` | Toggle an emoji reaction in real time |
+| `WS` | `/ws/{room_id}?token=...` | Real-time room chat, presence, typing & read receipts |
+| `WS` | `/ws/user?token=...` | Global user notifications & online presence |
