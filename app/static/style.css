@@ -460,6 +460,80 @@ body {
     border-top-right-radius: 4px;
 }
 
+.message-row.highlight .message-bubble {
+    box-shadow: 0 0 0 2px #93c5fd;
+    transition: box-shadow 0.25s ease;
+}
+
+.quoted-reply {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 10px;
+    margin-bottom: 6px;
+    border-left: 3px solid #60a5fa;
+    border-radius: 6px;
+    background-color: rgba(15, 23, 42, 0.35);
+    cursor: pointer;
+    text-align: left;
+    border-top: none;
+    border-right: none;
+    border-bottom: none;
+    width: 100%;
+    color: inherit;
+}
+
+.quoted-reply-sender {
+    font-size: 11px;
+    font-weight: 700;
+    color: #93c5fd;
+}
+
+.message-row.own .quoted-reply-sender {
+    color: #dbeafe;
+}
+
+.quoted-reply-text {
+    font-size: 12px;
+    opacity: 0.85;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.attachment-image-link {
+    display: block;
+    margin-top: 6px;
+}
+
+.attachment-image {
+    display: block;
+    max-width: 280px;
+    max-height: 240px;
+    border-radius: 10px;
+    object-fit: cover;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.attachment-file {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background-color: rgba(15, 23, 42, 0.35);
+    color: inherit;
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 500;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+}
+
+.attachment-file:hover {
+    text-decoration: underline;
+}
+
 .message-edited {
     font-size: 11px;
     color: var(--text-muted);
@@ -640,9 +714,83 @@ body {
 }
 
 .composer-bar {
-    padding: 14px 24px 18px;
+    padding: 12px 24px 18px;
     border-top: 1px solid var(--border-subtle);
     background-color: rgba(15, 23, 42, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.composer-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 12px;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-surface);
+    border-left: 3px solid var(--accent);
+}
+
+.composer-banner[hidden] {
+    display: none;
+}
+
+.banner-text {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    font-size: 12px;
+}
+
+.banner-label {
+    font-weight: 700;
+    color: #93c5fd;
+    white-space: nowrap;
+}
+
+.banner-snippet {
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.icon-close-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 4px;
+}
+
+.icon-close-btn:hover {
+    color: var(--text-primary);
+}
+
+.attach-btn {
+    width: 44px;
+    padding: 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 18px;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+.attach-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+}
+
+.attach-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .composer-form {

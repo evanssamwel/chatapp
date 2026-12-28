@@ -13,6 +13,8 @@ const state = {
     hasMoreMessages: false,
     searchQuery: "",
     searchTimer: null,
+    replyTarget: null,
+    pendingAttachment: null,
     roomReads: {},
     socket: null,
     userSocket: null,
@@ -47,6 +49,16 @@ const els = {
     messageForm: document.getElementById("message-form"),
     messageInput: document.getElementById("message-input"),
     sendBtn: document.getElementById("send-btn"),
+    fileInput: document.getElementById("file-input"),
+    attachBtn: document.getElementById("attach-btn"),
+    replyBanner: document.getElementById("reply-banner"),
+    replyBannerLabel: document.getElementById("reply-banner-label"),
+    replyBannerSnippet: document.getElementById("reply-banner-snippet"),
+    cancelReplyBtn: document.getElementById("cancel-reply-btn"),
+    attachmentBanner: document.getElementById("attachment-banner"),
+    attachmentBannerName: document.getElementById("attachment-banner-name"),
+    cancelAttachmentBtn: document.getElementById("cancel-attachment-btn"),
+    composerError: document.getElementById("composer-error"),
     authModal: document.getElementById("auth-modal"),
     tabLogin: document.getElementById("tab-login"),
     tabRegister: document.getElementById("tab-register"),
@@ -85,6 +97,42 @@ function setConnectionStatus(statusText, className) {
     const enabled = className === "connected";
     els.messageInput.disabled = !enabled;
     els.sendBtn.disabled = !enabled;
+    els.attachBtn.disabled = !enabled;
+}
+
+function showComposerError(message) {
+    if (!message) {
+        els.composerError.hidden = true;
+        els.composerError.textContent = "";
+        return;
+    }
+    els.composerError.textContent = message;
+    els.composerError.hidden = false;
+}
+
+function setReplyTarget(message) {
+    state.replyTarget = message;
+    if (!message) {
+        els.replyBanner.hidden = true;
+        return;
+    }
+    els.replyBannerLabel.textContent = `Replying to @${message.sender}`;
+    els.replyBannerSnippet.textContent =
+        message.content ||
+        (message.attachment_name ? `📎 ${message.attachment_name}` : "");
+    els.replyBanner.hidden = false;
+    els.messageInput.focus();
+}
+
+function setPendingAttachment(attachment) {
+    state.pendingAttachment = attachment;
+    if (!attachment) {
+        els.attachmentBanner.hidden = true;
+        els.fileInput.value = "";
+        return;
+    }
+    els.attachmentBannerName.textContent = attachment.name;
+    els.attachmentBanner.hidden = false;
 }
 
 function showRoomError(message) {
@@ -366,11 +414,12 @@ async function deleteMessageById(messageId) {
 }
 
 function startInlineEdit(row, message) {
+    const textEl = row.querySelector(".message-text");
     const bubble = row.querySelector(".message-bubble");
     if (!bubble || bubble.querySelector(".inline-edit-form")) return;
 
-    const currentText = bubble.textContent || "";
-    bubble.textContent = "";
+    const currentText = textEl ? textEl.textContent || "" : "";
+    if (textEl) textEl.hidden = true;
 
     const form = document.createElement("form");
     form.className = "inline-edit-form";
@@ -381,6 +430,11 @@ function startInlineEdit(row, message) {
     input.maxLength = 2000;
     input.required = true;
 
+    const restore = () => {
+        form.remove();
+        if (textEl) textEl.hidden = false;
+    };
+
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
     saveBtn.textContent = "Save";
@@ -389,15 +443,13 @@ function startInlineEdit(row, message) {
     cancelBtn.type = "button";
     cancelBtn.className = "cancel-btn";
     cancelBtn.textContent = "Cancel";
-    cancelBtn.addEventListener("click", () => {
-        bubble.textContent = currentText;
-    });
+    cancelBtn.addEventListener("click", restore);
 
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         const nextContent = input.value.trim();
         if (!nextContent || nextContent === currentText) {
-            bubble.textContent = currentText;
+            restore();
             return;
         }
         try {
@@ -406,11 +458,12 @@ function startInlineEdit(row, message) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ content: nextContent }),
             });
-            if (!res.ok) {
-                bubble.textContent = currentText;
+            restore();
+            if (!res.ok && textEl) {
+                textEl.textContent = currentText;
             }
         } catch {
-            bubble.textContent = currentText;
+            restore();
         }
     });
 
@@ -420,6 +473,16 @@ function startInlineEdit(row, message) {
     bubble.appendChild(form);
     input.focus();
     input.select();
+}
+
+function scrollToMessage(messageId) {
+    const target = els.messages.querySelector(
+        `.message-row[data-message-id="${messageId}"]`
+    );
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.add("highlight");
+    setTimeout(() => target.classList.remove("highlight"), 1400);
 }
 
 function createMessageElement(message) {
@@ -455,7 +518,63 @@ function createMessageElement(message) {
 
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
-    bubble.textContent = message.content;
+
+    if (message.reply_to) {
+        const quote = document.createElement("button");
+        quote.type = "button";
+        quote.className = "quoted-reply";
+
+        const qSender = document.createElement("span");
+        qSender.className = "quoted-reply-sender";
+        qSender.textContent = `@${message.reply_to.sender}`;
+
+        const qText = document.createElement("span");
+        qText.className = "quoted-reply-text";
+        qText.textContent =
+            message.reply_to.content ||
+            (message.reply_to.attachment_name
+                ? `📎 ${message.reply_to.attachment_name}`
+                : "");
+
+        quote.appendChild(qSender);
+        quote.appendChild(qText);
+        quote.addEventListener("click", () => scrollToMessage(message.reply_to.id));
+        bubble.appendChild(quote);
+    }
+
+    const textEl = document.createElement("div");
+    textEl.className = "message-text";
+    textEl.textContent = message.content || "";
+    textEl.hidden = !message.content;
+    bubble.appendChild(textEl);
+
+    if (message.attachment_url) {
+        const isImage =
+            message.attachment_type && message.attachment_type.startsWith("image/");
+        if (isImage) {
+            const link = document.createElement("a");
+            link.href = message.attachment_url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.className = "attachment-image-link";
+
+            const img = document.createElement("img");
+            img.src = message.attachment_url;
+            img.alt = message.attachment_name || "Image attachment";
+            img.className = "attachment-image";
+            link.appendChild(img);
+            bubble.appendChild(link);
+        } else {
+            const fileLink = document.createElement("a");
+            fileLink.href = message.attachment_url;
+            fileLink.target = "_blank";
+            fileLink.rel = "noopener noreferrer";
+            fileLink.download = message.attachment_name || "attachment";
+            fileLink.className = "attachment-file";
+            fileLink.textContent = `📎 ${message.attachment_name || "Download file"}`;
+            bubble.appendChild(fileLink);
+        }
+    }
 
     const reactionsRow = document.createElement("div");
     reactionsRow.className = "reactions-row";
@@ -473,6 +592,13 @@ function createMessageElement(message) {
         reactBtn.addEventListener("click", () => toggleReaction(message.id, emoji));
         actions.appendChild(reactBtn);
     }
+
+    const replyBtn = document.createElement("button");
+    replyBtn.type = "button";
+    replyBtn.className = "action-chip";
+    replyBtn.textContent = "Reply";
+    replyBtn.addEventListener("click", () => setReplyTarget(message));
+    actions.appendChild(replyBtn);
 
     if (state.user && message.user_id === state.user.id) {
         const editBtn = document.createElement("button");
@@ -579,8 +705,11 @@ function updateMessageInDom(message) {
         `.message-row[data-message-id="${message.id}"]`
     );
     if (!existing) return;
-    const bubble = existing.querySelector(".message-bubble");
-    if (bubble) bubble.textContent = message.content;
+    const textEl = existing.querySelector(".message-text");
+    if (textEl) {
+        textEl.textContent = message.content || "";
+        textEl.hidden = !message.content;
+    }
     const editedTag = existing.querySelector(".message-edited");
     if (editedTag) editedTag.hidden = !message.edited_at;
     const reactionsRow = existing.querySelector(".reactions-row");
@@ -637,11 +766,13 @@ async function handleRoomActivity(payload) {
             await loadDms();
             dm = state.dms.find((d) => d.id === payload.room_id);
         }
+        const previewText =
+            msg.content || (msg.attachment_name ? `📎 ${msg.attachment_name}` : "");
         if (dm) {
             dm.last_message = {
                 id: msg.id,
                 sender: msg.sender,
-                content: msg.content,
+                content: previewText,
                 created_at: msg.created_at,
             };
             if (!isCurrentRoom && !isFromMe) {
@@ -650,23 +781,25 @@ async function handleRoomActivity(payload) {
             state.dms = [dm, ...state.dms.filter((d) => d.id !== dm.id)];
             renderDms();
             if (!isCurrentRoom && !isFromMe) {
-                showToast(`@${msg.sender}`, msg.content, () => selectRoom(dm));
+                showToast(`@${msg.sender}`, previewText, () => selectRoom(dm));
             }
         }
     } else {
         const room = state.rooms.find((r) => r.id === payload.room_id);
+        const previewText =
+            msg.content || (msg.attachment_name ? `📎 ${msg.attachment_name}` : "");
         if (room) {
             room.last_message = {
                 id: msg.id,
                 sender: msg.sender,
-                content: msg.content,
+                content: previewText,
                 created_at: msg.created_at,
             };
             if (!isCurrentRoom && !isFromMe) {
                 room.unread_count = (room.unread_count || 0) + 1;
                 showToast(
                     `#${room.name} • ${msg.sender}`,
-                    msg.content,
+                    previewText,
                     () => selectRoom(room)
                 );
             }
@@ -884,6 +1017,9 @@ async function selectRoom(room) {
     state.activeRoom = room;
     state.searchQuery = "";
     els.searchInput.value = "";
+    setReplyTarget(null);
+    setPendingAttachment(null);
+    showComposerError("");
     els.activeRoomName.textContent = getRoomLabel(room);
     els.activeRoomDescription.textContent = room.is_dm && room.other_user
         ? `Private direct message with @${room.other_user.username}`
@@ -1067,14 +1203,71 @@ els.messageInput.addEventListener("input", () => {
     state.typingTimer = setTimeout(() => sendTypingState(false), 1500);
 });
 
-els.messageForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const content = els.messageInput.value.trim();
-    if (!content || !state.socket || state.socket.readyState !== WebSocket.OPEN) {
+els.cancelReplyBtn.addEventListener("click", () => setReplyTarget(null));
+els.cancelAttachmentBtn.addEventListener("click", () => setPendingAttachment(null));
+
+els.attachBtn.addEventListener("click", () => {
+    showComposerError("");
+    els.fileInput.click();
+});
+
+els.fileInput.addEventListener("change", async () => {
+    showComposerError("");
+    const file = els.fileInput.files && els.fileInput.files[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+        showComposerError("File exceeds 5 MB limit.");
+        els.fileInput.value = "";
         return;
     }
-    state.socket.send(JSON.stringify({ type: "message", content }));
+
+    els.attachBtn.disabled = true;
+    try {
+        const params = new URLSearchParams({ filename: file.name });
+        const res = await apiFetch(`/api/uploads?${params}`, {
+            method: "POST",
+            headers: {
+                "Content-Type": file.type || "application/octet-stream",
+            },
+            body: file,
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            showComposerError(data.detail || "Upload failed.");
+            els.fileInput.value = "";
+            return;
+        }
+        setPendingAttachment(data);
+        els.messageInput.focus();
+    } catch {
+        showComposerError("Network error while uploading file.");
+    } finally {
+        els.attachBtn.disabled =
+            !state.socket || state.socket.readyState !== WebSocket.OPEN;
+    }
+});
+
+els.messageForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    showComposerError("");
+    const content = els.messageInput.value.trim();
+    const attachment = state.pendingAttachment;
+    if ((!content && !attachment) || !state.socket || state.socket.readyState !== WebSocket.OPEN) {
+        return;
+    }
+    const payload = { type: "message", content };
+    if (state.replyTarget) {
+        payload.reply_to_id = state.replyTarget.id;
+    }
+    if (attachment) {
+        payload.attachment_url = attachment.url;
+        payload.attachment_name = attachment.name;
+        payload.attachment_type = attachment.content_type;
+    }
+    state.socket.send(JSON.stringify(payload));
     els.messageInput.value = "";
+    setReplyTarget(null);
+    setPendingAttachment(null);
     clearTimeout(state.typingTimer);
     sendTypingState(false);
 });

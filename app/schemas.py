@@ -1,6 +1,6 @@
 import re
 from datetime import datetime
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 USERNAME_PATTERN = re.compile(r"^[a-z0-9_-]{2,32}$")
 
@@ -125,7 +125,42 @@ class ReactionResponse(BaseModel):
     reactions: list[ReactionSummary]
 
 
+class ReplyPreview(BaseModel):
+    id: int
+    sender: str
+    content: str
+    attachment_name: str | None = None
+
+
+class UploadOut(BaseModel):
+    url: str
+    name: str
+    content_type: str
+    size: int
+
+
 class MessageCreate(BaseModel):
+    content: str = Field(default="", max_length=2000)
+    reply_to_id: int | None = Field(default=None, ge=1)
+    attachment_url: str | None = Field(default=None, max_length=512)
+    attachment_name: str | None = Field(default=None, max_length=255)
+    attachment_type: str | None = Field(default=None, max_length=100)
+
+    @field_validator("content")
+    @classmethod
+    def strip_content(cls, value: str) -> str:
+        return value.strip()
+
+    @model_validator(mode="after")
+    def require_content_or_attachment(self) -> "MessageCreate":
+        if not self.content and not self.attachment_url:
+            raise ValueError("Message must contain text or an attachment")
+        if self.attachment_url and not self.attachment_url.startswith("/uploads/"):
+            raise ValueError("Invalid attachment URL")
+        return self
+
+
+class MessageUpdate(BaseModel):
     content: str = Field(..., min_length=1, max_length=2000)
 
     @field_validator("content")
@@ -137,16 +172,17 @@ class MessageCreate(BaseModel):
         return cleaned
 
 
-class MessageUpdate(MessageCreate):
-    pass
-
-
 class MessageOut(BaseModel):
     id: int
     room_id: int
     user_id: int | None = None
     sender: str
     content: str
+    reply_to_id: int | None = None
+    reply_to: ReplyPreview | None = None
+    attachment_url: str | None = None
+    attachment_name: str | None = None
+    attachment_type: str | None = None
     edited_at: datetime | None = None
     created_at: datetime
     reactions: list[ReactionSummary] = Field(default_factory=list)

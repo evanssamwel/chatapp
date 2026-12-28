@@ -98,7 +98,28 @@
             <div id="typing-indicator" class="typing-indicator" aria-live="polite"></div>
 
             <footer class="composer-bar">
+                <div id="reply-banner" class="composer-banner" hidden>
+                    <div class="banner-text">
+                        <span id="reply-banner-label" class="banner-label"></span>
+                        <span id="reply-banner-snippet" class="banner-snippet"></span>
+                    </div>
+                    <button id="cancel-reply-btn" type="button" class="icon-close-btn" title="Cancel reply">&times;</button>
+                </div>
+                <div id="attachment-banner" class="composer-banner" hidden>
+                    <div class="banner-text">
+                        <span class="banner-label">Attachment</span>
+                        <span id="attachment-banner-name" class="banner-snippet"></span>
+                    </div>
+                    <button id="cancel-attachment-btn" type="button" class="icon-close-btn" title="Remove attachment">&times;</button>
+                </div>
                 <form id="message-form" class="composer-form">
+                    <input
+                        id="file-input"
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.csv,.json,.zip"
+                        hidden
+                    >
+                    <button id="attach-btn" type="button" class="attach-btn" title="Attach image or file" disabled>📎</button>
                     <input
                         id="message-input"
                         type="text"
@@ -109,6 +130,7 @@
                     >
                     <button id="send-btn" type="submit" disabled>Send</button>
                 </form>
+                <p id="composer-error" class="inline-error" role="alert" hidden></p>
             </footer>
         </main>
     </div>
