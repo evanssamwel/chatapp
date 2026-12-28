@@ -15,6 +15,7 @@ class InMemoryRepository:
         self._users: list[dict[str, Any]] = []
         self._rooms: list[dict[str, Any]] = []
         self._room_members: set[tuple[int, int]] = set()
+        self._room_reads: dict[tuple[int, int], dict[str, Any]] = {}
         self._messages: list[dict[str, Any]] = []
         self._reactions: list[tuple[int, int, str]] = []
         self._user_seq = 0
@@ -81,8 +82,38 @@ class InMemoryRepository:
             key=lambda u: u["username"],
         )
 
-    def list_rooms(self) -> list[dict[str, Any]]:
-        return [r for r in self._rooms if not r["is_dm"]]
+    def _room_activity(
+        self, room_id: int, user_id: int | None
+    ) -> tuple[int, dict[str, Any] | None]:
+        msgs = [m for m in self._messages if m["room_id"] == room_id]
+        last_msg = None
+        if msgs:
+            latest = msgs[-1]
+            last_msg = {
+                "id": latest["id"],
+                "sender": latest["sender"],
+                "content": latest["content"],
+                "created_at": latest["created_at"],
+            }
+        unread = 0
+        if user_id is not None:
+            receipt = self._room_reads.get((room_id, user_id))
+            last_read_id = receipt["last_read_message_id"] if receipt else 0
+            unread = sum(
+                1
+                for m in msgs
+                if m["id"] > last_read_id and m.get("user_id") != user_id
+            )
+        return unread, last_msg
+
+    def list_rooms(self, user_id: int | None = None) -> list[dict[str, Any]]:
+        results = []
+        for r in self._rooms:
+            if r["is_dm"]:
+                continue
+            unread, last_msg = self._room_activity(r["id"], user_id)
+            results.append({**r, "unread_count": unread, "last_message": last_msg})
+        return results
 
     def get_room(self, room_id: int) -> dict[str, Any] | None:
         for room in self._rooms:
@@ -100,6 +131,8 @@ class InMemoryRepository:
             "description": description,
             "is_dm": False,
             "dm_key": None,
+            "unread_count": 0,
+            "last_message": None,
             "created_at": datetime.now(timezone.utc),
         }
         self._rooms.append(room)
@@ -107,6 +140,9 @@ class InMemoryRepository:
 
     def is_room_member(self, room_id: int, user_id: int) -> bool:
         return (room_id, user_id) in self._room_members
+
+    def get_room_member_ids(self, room_id: int) -> list[int]:
+        return sorted(uid for (rid, uid) in self._room_members if rid == room_id)
 
     def get_or_create_dm(
         self, current_user_id: int, other_user_id: int
@@ -129,11 +165,14 @@ class InMemoryRepository:
         self._room_members.add((room["id"], other_user_id))
         other = self.get_user_by_id(other_user_id)
         assert other is not None
+        unread, last_msg = self._room_activity(room["id"], current_user_id)
         return {
             "id": room["id"],
             "name": room["name"],
             "is_dm": True,
             "other_user": {"id": other["id"], "username": other["username"]},
+            "unread_count": unread,
+            "last_message": last_msg,
             "created_at": room["created_at"],
         }
 
@@ -149,16 +188,54 @@ class InMemoryRepository:
             )
             other = self.get_user_by_id(other_id)
             assert other is not None
+            unread, last_msg = self._room_activity(room["id"], user_id)
             results.append(
                 {
                     "id": room["id"],
                     "name": room["name"],
                     "is_dm": True,
                     "other_user": {"id": other["id"], "username": other["username"]},
+                    "unread_count": unread,
+                    "last_message": last_msg,
                     "created_at": room["created_at"],
                 }
             )
+        results.sort(
+            key=lambda d: (
+                d["last_message"]["created_at"] if d["last_message"] else d["created_at"]
+            ),
+            reverse=True,
+        )
         return results
+
+    def mark_room_read(
+        self,
+        room_id: int,
+        user_id: int,
+        last_read_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        target_id = last_read_message_id
+        if target_id is None:
+            room_msgs = [m["id"] for m in self._messages if m["room_id"] == room_id]
+            target_id = max(room_msgs) if room_msgs else 0
+        existing = self._room_reads.get((room_id, user_id))
+        if existing is not None:
+            target_id = max(existing["last_read_message_id"], target_id)
+        user = self.get_user_by_id(user_id)
+        receipt = {
+            "room_id": room_id,
+            "user_id": user_id,
+            "username": user["username"] if user else "",
+            "last_read_message_id": target_id,
+            "read_at": datetime.now(timezone.utc),
+        }
+        self._room_reads[(room_id, user_id)] = receipt
+        return receipt
+
+    def get_room_reads(self, room_id: int) -> list[dict[str, Any]]:
+        return [
+            r for (rid, _), r in self._room_reads.items() if rid == room_id
+        ]
 
     def _reactions_for(self, message_id: int) -> list[dict[str, Any]]:
         grouped: dict[str, list[str]] = {}
@@ -626,3 +703,64 @@ def test_message_search_and_cursor_pagination(client: TestClient) -> None:
         "Second message about Postgres",
         "Fourth Postgres indexing tip",
     ]
+
+
+def test_unread_counts_read_receipts_and_user_notifications(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    bob = register_user(client, "bob")
+    alice_h = auth_headers(alice["access_token"])
+    bob_h = auth_headers(bob["access_token"])
+
+    dm = client.post("/api/dms", headers=alice_h, json={"username": "bob"}).json()
+    dm_id = dm["id"]
+
+    # Bob is connected to global /ws/user while Alice sends him a DM
+    with client.websocket_connect(f"/ws/user?token={bob['access_token']}") as ws_bob_user:
+        presence = ws_bob_user.receive_json()
+        assert presence["type"] == "global_presence"
+        assert "bob" in presence["online_usernames"]
+
+        with client.websocket_connect(f"/ws/{dm_id}?token={alice['access_token']}") as ws_alice_dm:
+            ws_alice_dm.receive_json()  # join presence
+
+            sent = client.post(
+                f"/api/rooms/{dm_id}/messages",
+                headers=alice_h,
+                json={"content": "Hey Bob, are you free?"},
+            )
+            assert sent.status_code == 201
+            msg_id = sent.json()["id"]
+            assert ws_alice_dm.receive_json()["type"] == "message"
+
+            # Bob gets instant live room_activity notification over /ws/user
+            notif = ws_bob_user.receive_json()
+            assert notif["type"] == "room_activity"
+            assert notif["room_id"] == dm_id
+            assert notif["is_dm"] is True
+            assert notif["message"]["content"] == "Hey Bob, are you free?"
+
+            # Bob's DM list shows unread_count=1 and last_message preview; Alice has unread_count=0
+            bob_dms = client.get("/api/dms", headers=bob_h).json()
+            assert bob_dms[0]["unread_count"] == 1
+            assert bob_dms[0]["last_message"]["content"] == "Hey Bob, are you free?"
+            alice_dms = client.get("/api/dms", headers=alice_h).json()
+            assert alice_dms[0]["unread_count"] == 0
+
+            # Bob marks the DM read -> Alice receives a live read_receipt event
+            read_res = client.post(
+                f"/api/rooms/{dm_id}/read",
+                headers=bob_h,
+                json={"last_read_message_id": msg_id},
+            )
+            assert read_res.status_code == 200
+            assert read_res.json()["last_read_message_id"] == msg_id
+
+            ws_receipt = ws_alice_dm.receive_json()
+            assert ws_receipt["type"] == "read_receipt"
+            assert ws_receipt["receipt"]["username"] == "bob"
+            assert ws_receipt["receipt"]["last_read_message_id"] == msg_id
+
+            # Bob's unread count is now 0 and GET /reads lists both users
+            assert client.get("/api/dms", headers=bob_h).json()[0]["unread_count"] == 0
+            reads = client.get(f"/api/rooms/{dm_id}/reads", headers=alice_h).json()
+            assert {r["username"] for r in reads} == {"alice", "bob"}
