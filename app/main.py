@@ -42,6 +42,7 @@ from app.schemas import (
     MessageCreate,
     MessageOut,
     MessageUpdate,
+    ProfileUpdate,
     ReactionResponse,
     ReactionToggle,
     ReadReceiptOut,
@@ -257,6 +258,8 @@ def create_app(
         user = {
             "id": record["id"],
             "username": record["username"],
+            "bio": record.get("bio", ""),
+            "avatar_color": record.get("avatar_color", "#3b82f6"),
             "created_at": record["created_at"],
         }
         token = create_access_token(user_id=user["id"], username=user["username"])
@@ -265,6 +268,20 @@ def create_app(
     @application.get("/api/auth/me", response_model=UserOut)
     def read_me(current_user: dict = Depends(get_current_user)) -> dict:
         return current_user
+
+    @application.patch("/api/auth/me", response_model=UserOut)
+    def update_me(
+        payload: ProfileUpdate,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> dict:
+        updated = db.update_user_profile(
+            current_user["id"],
+            bio=payload.bio,
+            avatar_color=payload.avatar_color,
+        )
+        assert updated is not None
+        return updated
 
     @application.get("/api/users", response_model=list[UserOut])
     def list_users(
