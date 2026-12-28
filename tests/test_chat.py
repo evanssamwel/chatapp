@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import RoomAlreadyExistsError, UserAlreadyExistsError
+from app.db import RoomAlreadyExistsError, UserAlreadyExistsError, default_avatar_color
 from app.main import create_app
 
 
@@ -44,12 +44,16 @@ class InMemoryRepository:
             "id": self._user_seq,
             "username": username,
             "password_hash": password_hash,
+            "bio": "",
+            "avatar_color": default_avatar_color(username),
             "created_at": datetime.now(timezone.utc),
         }
         self._users.append(user)
         return {
             "id": user["id"],
             "username": user["username"],
+            "bio": user["bio"],
+            "avatar_color": user["avatar_color"],
             "created_at": user["created_at"],
         }
 
@@ -65,8 +69,22 @@ class InMemoryRepository:
                 return {
                     "id": user["id"],
                     "username": user["username"],
+                    "bio": user["bio"],
+                    "avatar_color": user["avatar_color"],
                     "created_at": user["created_at"],
                 }
+        return None
+
+    def update_user_profile(
+        self, user_id: int, bio: str | None = None, avatar_color: str | None = None
+    ) -> dict[str, Any] | None:
+        for user in self._users:
+            if user["id"] == user_id:
+                if bio is not None:
+                    user["bio"] = bio
+                if avatar_color is not None:
+                    user["avatar_color"] = avatar_color
+                return self.get_user_by_id(user_id)
         return None
 
     def list_users(self) -> list[dict[str, Any]]:
@@ -75,6 +93,8 @@ class InMemoryRepository:
                 {
                     "id": u["id"],
                     "username": u["username"],
+                    "bio": u["bio"],
+                    "avatar_color": u["avatar_color"],
                     "created_at": u["created_at"],
                 }
                 for u in self._users
@@ -860,3 +880,29 @@ def test_quote_replies_and_file_attachments(client: TestClient) -> None:
         "content": "",
         "attachment_name": "notes.txt",
     }
+
+
+def test_user_profile_updates(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    headers = auth_headers(alice["access_token"])
+
+    # Invalid hex color rejected
+    bad = client.patch(
+        "/api/auth/me",
+        headers=headers,
+        json={"avatar_color": "not-a-color"},
+    )
+    assert bad.status_code == 422
+
+    updated = client.patch(
+        "/api/auth/me",
+        headers=headers,
+        json={"bio": "Building OnlineChat", "avatar_color": "#10B981"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["bio"] == "Building OnlineChat"
+    assert updated.json()["avatar_color"] == "#10b981"
+
+    me = client.get("/api/auth/me", headers=headers).json()
+    assert me["bio"] == "Building OnlineChat"
+    assert me["avatar_color"] == "#10b981"
