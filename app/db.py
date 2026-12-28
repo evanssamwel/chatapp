@@ -34,7 +34,13 @@ class ChatRepository(Protocol):
         self, current_user_id: int, other_user_id: int
     ) -> dict[str, Any]: ...
     def list_dms(self, user_id: int) -> list[dict[str, Any]]: ...
-    def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]: ...
+    def list_messages(
+        self,
+        room_id: int,
+        limit: int = 50,
+        before_id: int | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]: ...
     def get_message(self, message_id: int) -> dict[str, Any] | None: ...
     def create_message(
         self,
@@ -342,23 +348,45 @@ class PostgresRepository:
             ]
         return result
 
-    def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    def list_messages(
+        self,
+        room_id: int,
+        limit: int = 50,
+        before_id: int | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        conditions = ["room_id = %s"]
+        params: list[Any] = [room_id]
+
+        if before_id is not None:
+            conditions.append("id < %s")
+            params.append(before_id)
+
+        cleaned_query = query.strip() if query else ""
+        if cleaned_query:
+            pattern = f"%{cleaned_query}%"
+            conditions.append("(content ILIKE %s OR sender ILIKE %s)")
+            params.extend([pattern, pattern])
+
+        where_clause = " AND ".join(conditions)
+        params.append(limit)
+
         pool = self._require_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT id, room_id, user_id, sender, content, edited_at, created_at
                     FROM (
                         SELECT id, room_id, user_id, sender, content, edited_at, created_at
                         FROM messages
-                        WHERE room_id = %s
+                        WHERE {where_clause}
                         ORDER BY created_at DESC, id DESC
                         LIMIT %s
                     ) AS recent
                     ORDER BY created_at ASC, id ASC
                     """,
-                    (room_id, limit),
+                    tuple(params),
                 )
                 messages = list(cur.fetchall())
                 reactions_map = self._fetch_reactions_by_message(

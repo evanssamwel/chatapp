@@ -269,11 +269,18 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     def list_messages(
         room_id: int,
         limit: int = Query(default=50, ge=1, le=200),
+        before_id: int | None = Query(default=None, ge=1),
+        q: str | None = Query(default=None, max_length=100),
         current_user: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
     ) -> list[dict]:
         _ensure_room_access(room_id, current_user["id"], db)
-        return db.list_messages(room_id=room_id, limit=limit)
+        return db.list_messages(
+            room_id=room_id,
+            limit=limit,
+            before_id=before_id,
+            query=q,
+        )
 
     @application.post(
         "/api/rooms/{room_id}/messages",

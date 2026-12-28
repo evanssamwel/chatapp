@@ -174,11 +174,27 @@ class InMemoryRepository:
             for emoji, users in grouped.items()
         ]
 
-    def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
-        room_messages = [m for m in self._messages if m["room_id"] == room_id][-limit:]
+    def list_messages(
+        self,
+        room_id: int,
+        limit: int = 50,
+        before_id: int | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        room_messages = [m for m in self._messages if m["room_id"] == room_id]
+        if before_id is not None:
+            room_messages = [m for m in room_messages if m["id"] < before_id]
+        cleaned_query = query.strip().lower() if query else ""
+        if cleaned_query:
+            room_messages = [
+                m
+                for m in room_messages
+                if cleaned_query in m["content"].lower()
+                or cleaned_query in m["sender"].lower()
+            ]
         return [
             {**m, "reactions": self._reactions_for(m["id"])}
-            for m in room_messages
+            for m in room_messages[-limit:]
         ]
 
     def get_message(self, message_id: int) -> dict[str, Any] | None:
@@ -568,3 +584,45 @@ def test_message_edit_delete_and_reactions(client: TestClient) -> None:
         assert ws_del == {"type": "message_deleted", "message_id": msg_id, "room_id": 1}
 
     assert client.get("/api/rooms/1/messages", headers=alice_h).json() == []
+
+
+def test_message_search_and_cursor_pagination(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    headers = auth_headers(alice["access_token"])
+
+    contents = [
+        "First deploy note",
+        "Second message about Postgres",
+        "Third casual hello",
+        "Fourth Postgres indexing tip",
+        "Fifth wrap-up",
+    ]
+    created_ids = []
+    for text in contents:
+        res = client.post("/api/rooms/1/messages", headers=headers, json={"content": text})
+        assert res.status_code == 201
+        created_ids.append(res.json()["id"])
+
+    # Latest 2 messages
+    page1 = client.get("/api/rooms/1/messages?limit=2", headers=headers).json()
+    assert [m["content"] for m in page1] == [
+        "Fourth Postgres indexing tip",
+        "Fifth wrap-up",
+    ]
+
+    # Previous 2 messages before page1[0]["id"]
+    page2 = client.get(
+        f"/api/rooms/1/messages?limit=2&before_id={page1[0]['id']}",
+        headers=headers,
+    ).json()
+    assert [m["content"] for m in page2] == [
+        "Second message about Postgres",
+        "Third casual hello",
+    ]
+
+    # Case-insensitive search
+    search = client.get("/api/rooms/1/messages?q=postgres", headers=headers).json()
+    assert [m["content"] for m in search] == [
+        "Second message about Postgres",
+        "Fourth Postgres indexing tip",
+    ]
