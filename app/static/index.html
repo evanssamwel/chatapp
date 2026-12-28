@@ -80,7 +80,17 @@
                     <h2 id="active-room-name"># general</h2>
                     <p id="active-room-description" class="room-description">Select a room to start chatting</p>
                 </div>
-                <div id="connection-status" class="connection-pill disconnected">Disconnected</div>
+                <div class="header-controls">
+                    <input
+                        id="search-input"
+                        type="search"
+                        class="search-input"
+                        placeholder="Search messages..."
+                        maxlength="100"
+                        autocomplete="off"
+                    >
+                    <div id="connection-status" class="connection-pill disconnected">Disconnected</div>
+                </div>
             </header>
 
             <section id="messages" class="messages" aria-live="polite"></section>

@@ -1,5 +1,6 @@
 const TOKEN_STORAGE_KEY = "chatapp_token";
 const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥"];
+const PAGE_SIZE = 50;
 
 const state = {
     token: "",
@@ -8,6 +9,10 @@ const state = {
     rooms: [],
     dms: [],
     activeRoom: null,
+    oldestMessageId: null,
+    hasMoreMessages: false,
+    searchQuery: "",
+    searchTimer: null,
     socket: null,
     reconnectTimer: null,
     typingUsers: new Set(),
@@ -32,6 +37,7 @@ const els = {
     signOutBtn: document.getElementById("sign-out-btn"),
     activeRoomName: document.getElementById("active-room-name"),
     activeRoomDescription: document.getElementById("active-room-description"),
+    searchInput: document.getElementById("search-input"),
     connectionStatus: document.getElementById("connection-status"),
     messages: document.getElementById("messages"),
     typingIndicator: document.getElementById("typing-indicator"),
@@ -500,7 +506,9 @@ function connectWebSocket(room) {
         if (payload.type === "message" && payload.message) {
             state.typingUsers.delete(payload.message.sender);
             renderTypingIndicator();
-            appendMessage(payload.message);
+            if (!state.searchQuery) {
+                appendMessage(payload.message);
+            }
         } else if (payload.type === "message_updated" && payload.message) {
             updateMessageInDom(payload.message);
         } else if (payload.type === "message_deleted" && payload.message_id) {
@@ -537,18 +545,44 @@ function connectWebSocket(room) {
     });
 }
 
-async function loadHistory(room) {
+function renderLoadOlderButton(room) {
+    const existing = els.messages.querySelector(".load-older-btn");
+    if (existing) existing.remove();
+    if (!state.hasMoreMessages || !state.oldestMessageId) return;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "load-older-btn";
+    btn.textContent = "Load older messages";
+    btn.addEventListener("click", () => loadOlderMessages(room));
+    els.messages.prepend(btn);
+}
+
+async function loadHistory(room, query = "") {
     els.messages.innerHTML = "";
+    state.oldestMessageId = null;
+    state.hasMoreMessages = false;
+
+    const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
+    if (query.trim()) {
+        params.set("q", query.trim());
+    }
+
     try {
-        const res = await apiFetch(`/api/rooms/${room.id}/messages?limit=100`);
+        const res = await apiFetch(`/api/rooms/${room.id}/messages?${params}`);
         if (!res.ok) throw new Error("Failed to load messages");
         const messages = await res.json();
         if (messages.length === 0) {
             const empty = document.createElement("p");
             empty.className = "empty-state";
-            empty.textContent = `No messages in ${getRoomLabel(room)} yet. Say hello!`;
+            empty.textContent = query.trim()
+                ? `No messages matching "${query.trim()}" in ${getRoomLabel(room)}.`
+                : `No messages in ${getRoomLabel(room)} yet. Say hello!`;
             els.messages.appendChild(empty);
         } else {
+            state.oldestMessageId = messages[0].id;
+            state.hasMoreMessages = messages.length === PAGE_SIZE;
+            renderLoadOlderButton(room);
             for (const msg of messages) {
                 appendMessage(msg);
             }
@@ -558,8 +592,45 @@ async function loadHistory(room) {
     }
 }
 
+async function loadOlderMessages(room) {
+    if (!state.oldestMessageId) return;
+    const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        before_id: String(state.oldestMessageId),
+    });
+    if (state.searchQuery.trim()) {
+        params.set("q", state.searchQuery.trim());
+    }
+
+    const previousHeight = els.messages.scrollHeight;
+    try {
+        const res = await apiFetch(`/api/rooms/${room.id}/messages?${params}`);
+        if (!res.ok) return;
+        const older = await res.json();
+        state.hasMoreMessages = older.length === PAGE_SIZE;
+
+        const existingBtn = els.messages.querySelector(".load-older-btn");
+        if (existingBtn) existingBtn.remove();
+
+        if (older.length > 0) {
+            state.oldestMessageId = older[0].id;
+            const fragment = document.createDocumentFragment();
+            for (const msg of older) {
+                fragment.appendChild(createMessageElement(msg));
+            }
+            els.messages.prepend(fragment);
+            renderLoadOlderButton(room);
+            els.messages.scrollTop = els.messages.scrollHeight - previousHeight;
+        }
+    } catch {
+        // Ignore transient errors
+    }
+}
+
 async function selectRoom(room) {
     state.activeRoom = room;
+    state.searchQuery = "";
+    els.searchInput.value = "";
     els.activeRoomName.textContent = getRoomLabel(room);
     els.activeRoomDescription.textContent = room.is_dm && room.other_user
         ? `Private direct message with @${room.other_user.username}`
@@ -716,6 +787,17 @@ els.startDmForm.addEventListener("submit", async (event) => {
     } catch {
         showDmError("Network error while starting DM");
     }
+});
+
+els.searchInput.addEventListener("input", () => {
+    const query = els.searchInput.value;
+    state.searchQuery = query;
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => {
+        if (state.activeRoom) {
+            loadHistory(state.activeRoom, query);
+        }
+    }, 250);
 });
 
 els.messageInput.addEventListener("input", () => {
