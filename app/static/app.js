@@ -5,6 +5,7 @@ const state = {
     user: null,
     authMode: "login",
     rooms: [],
+    dms: [],
     activeRoom: null,
     socket: null,
     reconnectTimer: null,
@@ -19,6 +20,11 @@ const els = {
     createRoomForm: document.getElementById("create-room-form"),
     newRoomInput: document.getElementById("new-room-input"),
     roomError: document.getElementById("room-error"),
+    dmList: document.getElementById("dm-list"),
+    startDmForm: document.getElementById("start-dm-form"),
+    dmUsernameInput: document.getElementById("dm-username-input"),
+    usersDatalist: document.getElementById("users-datalist"),
+    dmError: document.getElementById("dm-error"),
     onlineList: document.getElementById("online-list"),
     onlineCount: document.getElementById("online-count"),
     currentUsername: document.getElementById("current-username"),
@@ -80,6 +86,16 @@ function showRoomError(message) {
     els.roomError.hidden = false;
 }
 
+function showDmError(message) {
+    if (!message) {
+        els.dmError.hidden = true;
+        els.dmError.textContent = "";
+        return;
+    }
+    els.dmError.textContent = message;
+    els.dmError.hidden = false;
+}
+
 function showAuthError(message) {
     if (!message) {
         els.authError.hidden = true;
@@ -124,16 +140,26 @@ function handleSignOut(notice = "") {
     state.token = "";
     state.user = null;
     state.rooms = [];
+    state.dms = [];
     state.activeRoom = null;
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     els.currentUsername.textContent = "Not signed in";
     els.roomList.innerHTML = "";
+    els.dmList.innerHTML = "";
+    els.usersDatalist.innerHTML = "";
     els.onlineList.innerHTML = "";
     els.onlineCount.textContent = "0";
     els.messages.innerHTML = "";
     setConnectionStatus("Disconnected", "disconnected");
     setAuthMode("login");
     openAuthModal(notice);
+}
+
+function getRoomLabel(room) {
+    if (room.is_dm && room.other_user) {
+        return `@ ${room.other_user.username}`;
+    }
+    return `# ${room.name}`;
 }
 
 function renderRooms() {
@@ -150,6 +176,23 @@ function renderRooms() {
         button.addEventListener("click", () => selectRoom(room));
         li.appendChild(button);
         els.roomList.appendChild(li);
+    }
+}
+
+function renderDms() {
+    els.dmList.innerHTML = "";
+    for (const dm of state.dms) {
+        const li = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "room-item";
+        if (state.activeRoom && state.activeRoom.id === dm.id) {
+            button.classList.add("active");
+        }
+        button.textContent = `@ ${dm.other_user.username}`;
+        button.addEventListener("click", () => selectRoom(dm));
+        li.appendChild(button);
+        els.dmList.appendChild(li);
     }
 }
 
@@ -284,7 +327,7 @@ function connectWebSocket(room) {
             renderOnlineUsers(payload.online_users || []);
             if (payload.username && state.user && payload.username !== state.user.username) {
                 const verb = payload.action === "join" ? "joined" : "left";
-                appendSystemNotice(`${payload.username} ${verb} #${room.name}`);
+                appendSystemNotice(`${payload.username} ${verb} ${getRoomLabel(room)}`);
             }
         } else if (payload.type === "typing") {
             if (payload.is_typing) {
@@ -319,7 +362,7 @@ async function loadHistory(room) {
         if (messages.length === 0) {
             const empty = document.createElement("p");
             empty.className = "empty-state";
-            empty.textContent = `No messages in #${room.name} yet. Say hello!`;
+            empty.textContent = `No messages in ${getRoomLabel(room)} yet. Say hello!`;
             els.messages.appendChild(empty);
         } else {
             for (const msg of messages) {
@@ -333,14 +376,48 @@ async function loadHistory(room) {
 
 async function selectRoom(room) {
     state.activeRoom = room;
-    els.activeRoomName.textContent = `# ${room.name}`;
-    els.activeRoomDescription.textContent =
-        room.description || `Chatting in #${room.name}`;
+    els.activeRoomName.textContent = getRoomLabel(room);
+    els.activeRoomDescription.textContent = room.is_dm && room.other_user
+        ? `Private direct message with @${room.other_user.username}`
+        : room.description || `Chatting in #${room.name}`;
     renderRooms();
+    renderDms();
     await loadHistory(room);
     if (state.token && state.user) {
         connectWebSocket(room);
     }
+}
+
+async function loadUsersDirectory() {
+    try {
+        const res = await apiFetch("/api/users");
+        if (!res.ok) return;
+        const users = await res.json();
+        els.usersDatalist.innerHTML = "";
+        for (const user of users) {
+            if (state.user && user.id === state.user.id) continue;
+            const option = document.createElement("option");
+            option.value = user.username;
+            els.usersDatalist.appendChild(option);
+        }
+    } catch {
+        // Optional helper list; ignore transient errors
+    }
+}
+
+async function loadDms() {
+    try {
+        const res = await apiFetch("/api/dms");
+        if (!res.ok) return;
+        state.dms = await res.json();
+        renderDms();
+    } catch {
+        showDmError("Could not load direct messages.");
+    }
+}
+
+async function loadWorkspace() {
+    await Promise.all([loadRooms(), loadDms(), loadUsersDirectory()]);
 }
 
 async function loadRooms() {
@@ -396,7 +473,7 @@ els.authForm.addEventListener("submit", async (event) => {
         localStorage.setItem(TOKEN_STORAGE_KEY, state.token);
         els.currentUsername.textContent = state.user.username;
         closeAuthModal();
-        await loadRooms();
+        await loadWorkspace();
     } catch {
         showAuthError("Network error while contacting server.");
     }
@@ -426,6 +503,34 @@ els.createRoomForm.addEventListener("submit", async (event) => {
         await selectRoom(data);
     } catch {
         showRoomError("Network error while creating room");
+    }
+});
+
+els.startDmForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showDmError("");
+    const username = els.dmUsernameInput.value.trim().replace(/^@/, "");
+    if (!username) return;
+
+    try {
+        const res = await apiFetch("/api/dms", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            showDmError(data.detail || "Could not start direct message");
+            return;
+        }
+        els.dmUsernameInput.value = "";
+        const existingIndex = state.dms.findIndex((dm) => dm.id === data.id);
+        if (existingIndex === -1) {
+            state.dms.unshift(data);
+        }
+        await selectRoom(data);
+    } catch {
+        showDmError("Network error while starting DM");
     }
 });
 
@@ -471,7 +576,7 @@ async function init() {
         }
         state.user = await res.json();
         els.currentUsername.textContent = state.user.username;
-        await loadRooms();
+        await loadWorkspace();
     } catch {
         handleSignOut("Could not reach server.");
     }

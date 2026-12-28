@@ -34,6 +34,8 @@ from app.db import (
 from app.schemas import (
     AuthCredentials,
     AuthTokenOut,
+    DMCreate,
+    DMRoomOut,
     MessageCreate,
     MessageOut,
     RoomCreate,
@@ -85,6 +87,21 @@ def get_current_user(
 
 def _serialize_message(row: dict) -> dict:
     return MessageOut.model_validate(row).model_dump(mode="json")
+
+
+def _ensure_room_access(room_id: int, user_id: int, db: ChatRepository) -> dict:
+    room = db.get_room(room_id)
+    if room is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Room {room_id} not found",
+        )
+    if room.get("is_dm") and not db.is_room_member(room_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this direct message",
+        )
+    return room
 
 
 def create_app(repository: ChatRepository | None = None) -> FastAPI:
@@ -202,18 +219,44 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                 detail=str(exc),
             ) from exc
 
+    @application.get("/api/dms", response_model=list[DMRoomOut])
+    def list_dms(
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> list[dict]:
+        return db.list_dms(current_user["id"])
+
+    @application.post(
+        "/api/dms",
+        response_model=DMRoomOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_or_get_dm(
+        payload: DMCreate,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> dict:
+        target = db.get_user_by_username(payload.username)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"User '{payload.username}' not found",
+            )
+        if target["id"] == current_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot start a direct message with yourself",
+            )
+        return db.get_or_create_dm(current_user["id"], target["id"])
+
     @application.get("/api/rooms/{room_id}/online")
     def room_online_users(
         room_id: int,
-        _: dict = Depends(get_current_user),
+        current_user: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
         manager: ConnectionManager = Depends(get_ws_manager),
     ) -> dict:
-        if db.get_room(room_id) is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Room {room_id} not found",
-            )
+        _ensure_room_access(room_id, current_user["id"], db)
         return {"room_id": room_id, "online_users": manager.active_users(room_id)}
 
     @application.get(
@@ -223,14 +266,10 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
     def list_messages(
         room_id: int,
         limit: int = Query(default=50, ge=1, le=200),
-        _: dict = Depends(get_current_user),
+        current_user: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
     ) -> list[dict]:
-        if db.get_room(room_id) is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Room {room_id} not found",
-            )
+        _ensure_room_access(room_id, current_user["id"], db)
         return db.list_messages(room_id=room_id, limit=limit)
 
     @application.post(
@@ -245,12 +284,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         db: ChatRepository = Depends(get_repo),
         manager: ConnectionManager = Depends(get_ws_manager),
     ) -> dict:
-        room = await run_in_threadpool(db.get_room, room_id)
-        if room is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Room {room_id} not found",
-            )
+        await run_in_threadpool(_ensure_room_access, room_id, current_user["id"], db)
         saved = await run_in_threadpool(
             db.create_message,
             room_id,
@@ -289,6 +323,13 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
             await websocket.accept()
             await websocket.close(code=4004, reason="Room not found")
             return
+
+        if room.get("is_dm"):
+            is_member = await run_in_threadpool(db.is_room_member, room_id, user["id"])
+            if not is_member:
+                await websocket.accept()
+                await websocket.close(code=4003, reason="Forbidden")
+                return
 
         username = user["username"]
         user_id = user["id"]

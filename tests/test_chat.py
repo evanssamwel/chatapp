@@ -14,6 +14,7 @@ class InMemoryRepository:
     def __init__(self) -> None:
         self._users: list[dict[str, Any]] = []
         self._rooms: list[dict[str, Any]] = []
+        self._room_members: set[tuple[int, int]] = set()
         self._messages: list[dict[str, Any]] = []
         self._user_seq = 0
         self._room_seq = 0
@@ -80,7 +81,7 @@ class InMemoryRepository:
         )
 
     def list_rooms(self) -> list[dict[str, Any]]:
-        return list(self._rooms)
+        return [r for r in self._rooms if not r["is_dm"]]
 
     def get_room(self, room_id: int) -> dict[str, Any] | None:
         for room in self._rooms:
@@ -96,10 +97,67 @@ class InMemoryRepository:
             "id": self._room_seq,
             "name": name,
             "description": description,
+            "is_dm": False,
+            "dm_key": None,
             "created_at": datetime.now(timezone.utc),
         }
         self._rooms.append(room)
         return room
+
+    def is_room_member(self, room_id: int, user_id: int) -> bool:
+        return (room_id, user_id) in self._room_members
+
+    def get_or_create_dm(
+        self, current_user_id: int, other_user_id: int
+    ) -> dict[str, Any]:
+        low_id, high_id = sorted((current_user_id, other_user_id))
+        dm_key = f"{low_id}:{high_id}"
+        room = next((r for r in self._rooms if r["dm_key"] == dm_key), None)
+        if room is None:
+            self._room_seq += 1
+            room = {
+                "id": self._room_seq,
+                "name": f"dm-{low_id}-{high_id}",
+                "description": "",
+                "is_dm": True,
+                "dm_key": dm_key,
+                "created_at": datetime.now(timezone.utc),
+            }
+            self._rooms.append(room)
+        self._room_members.add((room["id"], current_user_id))
+        self._room_members.add((room["id"], other_user_id))
+        other = self.get_user_by_id(other_user_id)
+        assert other is not None
+        return {
+            "id": room["id"],
+            "name": room["name"],
+            "is_dm": True,
+            "other_user": {"id": other["id"], "username": other["username"]},
+            "created_at": room["created_at"],
+        }
+
+    def list_dms(self, user_id: int) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        for room in reversed(self._rooms):
+            if not room["is_dm"]:
+                continue
+            if (room["id"], user_id) not in self._room_members:
+                continue
+            other_id = next(
+                uid for (rid, uid) in self._room_members if rid == room["id"] and uid != user_id
+            )
+            other = self.get_user_by_id(other_id)
+            assert other is not None
+            results.append(
+                {
+                    "id": room["id"],
+                    "name": room["name"],
+                    "is_dm": True,
+                    "other_user": {"id": other["id"], "username": other["username"]},
+                    "created_at": room["created_at"],
+                }
+            )
+        return results
 
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
         room_messages = [m for m in self._messages if m["room_id"] == room_id]
@@ -315,3 +373,63 @@ def test_websocket_rejects_unauthenticated_or_missing_room(client: TestClient) -
     with client.websocket_connect(f"/ws/999?token={alice['access_token']}") as ws:
         with pytest.raises(Exception):
             ws.receive_json()
+
+
+def test_direct_messages_privacy_and_realtime(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    bob = register_user(client, "bob")
+    charlie = register_user(client, "charlie")
+
+    alice_h = auth_headers(alice["access_token"])
+    bob_h = auth_headers(bob["access_token"])
+    charlie_h = auth_headers(charlie["access_token"])
+
+    # Cannot DM yourself or unknown user
+    assert client.post("/api/dms", headers=alice_h, json={"username": "alice"}).status_code == 400
+    assert client.post("/api/dms", headers=alice_h, json={"username": "nobody"}).status_code == 404
+
+    # Creating DM is idempotent from either side
+    dm1 = client.post("/api/dms", headers=alice_h, json={"username": "bob"})
+    assert dm1.status_code == 201
+    dm_data = dm1.json()
+    assert dm_data["other_user"]["username"] == "bob"
+
+    dm2 = client.post("/api/dms", headers=bob_h, json={"username": "alice"})
+    assert dm2.status_code == 201
+    assert dm2.json()["id"] == dm_data["id"]
+    assert dm2.json()["other_user"]["username"] == "alice"
+
+    dm_id = dm_data["id"]
+
+    # DM should not leak into public rooms list
+    public_room_ids = [r["id"] for r in client.get("/api/rooms", headers=alice_h).json()]
+    assert dm_id not in public_room_ids
+
+    # Both Alice and Bob see the DM; Charlie does not
+    assert [d["id"] for d in client.get("/api/dms", headers=alice_h).json()] == [dm_id]
+    assert [d["id"] for d in client.get("/api/dms", headers=bob_h).json()] == [dm_id]
+    assert client.get("/api/dms", headers=charlie_h).json() == []
+
+    # Charlie cannot read, post, or connect to Alice & Bob's DM
+    assert client.get(f"/api/rooms/{dm_id}/messages", headers=charlie_h).status_code == 403
+    assert (
+        client.post(
+            f"/api/rooms/{dm_id}/messages",
+            headers=charlie_h,
+            json={"content": "sneaking in"},
+        ).status_code
+        == 403
+    )
+    with client.websocket_connect(f"/ws/{dm_id}?token={charlie['access_token']}") as ws:
+        with pytest.raises(Exception):
+            ws.receive_json()
+
+    # Alice and Bob can chat live over WebSocket in the DM
+    with client.websocket_connect(f"/ws/{dm_id}?token={alice['access_token']}") as ws_a:
+        ws_a.receive_json()  # join presence
+        with client.websocket_connect(f"/ws/{dm_id}?token={bob['access_token']}") as ws_b:
+            ws_a.receive_json()
+            ws_b.receive_json()
+            ws_a.send_json({"type": "message", "content": "Private hello!"})
+            assert ws_a.receive_json()["message"]["content"] == "Private hello!"
+            assert ws_b.receive_json()["message"]["content"] == "Private hello!"

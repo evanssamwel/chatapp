@@ -36,6 +36,27 @@
                 <p id="room-error" class="inline-error" role="alert" hidden></p>
             </section>
 
+            <section class="sidebar-section">
+                <div class="section-header">
+                    <h2>Direct Messages</h2>
+                </div>
+                <ul id="dm-list" class="room-list" aria-label="Direct messages"></ul>
+                <form id="start-dm-form" class="create-room-form">
+                    <input
+                        id="dm-username-input"
+                        type="text"
+                        list="users-datalist"
+                        placeholder="Start DM (@username)..."
+                        maxlength="32"
+                        autocomplete="off"
+                        required
+                    >
+                    <datalist id="users-datalist"></datalist>
+                    <button type="submit" title="Start direct message">+</button>
+                </form>
+                <p id="dm-error" class="inline-error" role="alert" hidden></p>
+            </section>
+
             <section class="sidebar-section online-section">
                 <div class="section-header">
                     <h2>Online</h2>
