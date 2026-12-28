@@ -1,4 +1,5 @@
 const TOKEN_STORAGE_KEY = "chatapp_token";
+const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥"];
 
 const state = {
     token: "",
@@ -237,12 +238,109 @@ function scrollToBottom() {
     els.messages.scrollTop = els.messages.scrollHeight;
 }
 
-function appendMessage(message) {
-    clearEmptyState();
+function renderReactionsContainer(container, messageId, reactions) {
+    container.innerHTML = "";
+    const myUsername = state.user ? state.user.username : "";
+    for (const reaction of reactions || []) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "reaction-pill";
+        if (myUsername && reaction.users.includes(myUsername)) {
+            pill.classList.add("active");
+        }
+        pill.title = reaction.users.join(", ");
+        pill.textContent = `${reaction.emoji} ${reaction.count}`;
+        pill.addEventListener("click", () => toggleReaction(messageId, reaction.emoji));
+        container.appendChild(pill);
+    }
+    container.hidden = !reactions || reactions.length === 0;
+}
 
+async function toggleReaction(messageId, emoji) {
+    try {
+        await apiFetch(`/api/messages/${messageId}/reactions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ emoji }),
+        });
+    } catch {
+        // Ignore transient network errors
+    }
+}
+
+async function deleteMessageById(messageId) {
+    try {
+        await apiFetch(`/api/messages/${messageId}`, { method: "DELETE" });
+    } catch {
+        // Ignore transient network errors
+    }
+}
+
+function startInlineEdit(row, message) {
+    const bubble = row.querySelector(".message-bubble");
+    if (!bubble || bubble.querySelector(".inline-edit-form")) return;
+
+    const currentText = bubble.textContent || "";
+    bubble.textContent = "";
+
+    const form = document.createElement("form");
+    form.className = "inline-edit-form";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = currentText;
+    input.maxLength = 2000;
+    input.required = true;
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.textContent = "Save";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "cancel-btn";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => {
+        bubble.textContent = currentText;
+    });
+
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const nextContent = input.value.trim();
+        if (!nextContent || nextContent === currentText) {
+            bubble.textContent = currentText;
+            return;
+        }
+        try {
+            const res = await apiFetch(`/api/messages/${message.id}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ content: nextContent }),
+            });
+            if (!res.ok) {
+                bubble.textContent = currentText;
+            }
+        } catch {
+            bubble.textContent = currentText;
+        }
+    });
+
+    form.appendChild(input);
+    form.appendChild(saveBtn);
+    form.appendChild(cancelBtn);
+    bubble.appendChild(form);
+    input.focus();
+    input.select();
+}
+
+function createMessageElement(message) {
     const row = document.createElement("div");
     row.className = "message-row";
-    if (state.user && message.sender === state.user.username) {
+    row.dataset.messageId = String(message.id);
+    const isOwn =
+        state.user &&
+        (message.user_id === state.user.id || message.sender === state.user.username);
+    if (isOwn) {
         row.classList.add("own");
     }
 
@@ -260,14 +358,94 @@ function appendMessage(message) {
     meta.appendChild(sender);
     meta.appendChild(time);
 
+    const editedTag = document.createElement("span");
+    editedTag.className = "message-edited";
+    editedTag.textContent = "(edited)";
+    editedTag.hidden = !message.edited_at;
+    meta.appendChild(editedTag);
+
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
     bubble.textContent = message.content;
 
+    const reactionsRow = document.createElement("div");
+    reactionsRow.className = "reactions-row";
+    renderReactionsContainer(reactionsRow, message.id, message.reactions || []);
+
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+
+    for (const emoji of QUICK_EMOJIS) {
+        const reactBtn = document.createElement("button");
+        reactBtn.type = "button";
+        reactBtn.className = "action-chip";
+        reactBtn.title = `React with ${emoji}`;
+        reactBtn.textContent = emoji;
+        reactBtn.addEventListener("click", () => toggleReaction(message.id, emoji));
+        actions.appendChild(reactBtn);
+    }
+
+    if (state.user && message.user_id === state.user.id) {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "action-chip";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => startInlineEdit(row, message));
+        actions.appendChild(editBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "action-chip danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => deleteMessageById(message.id));
+        actions.appendChild(delBtn);
+    }
+
     row.appendChild(meta);
     row.appendChild(bubble);
+    row.appendChild(reactionsRow);
+    row.appendChild(actions);
+    return row;
+}
+
+function appendMessage(message) {
+    clearEmptyState();
+    const row = createMessageElement(message);
     els.messages.appendChild(row);
     scrollToBottom();
+}
+
+function updateMessageInDom(message) {
+    const existing = els.messages.querySelector(
+        `.message-row[data-message-id="${message.id}"]`
+    );
+    if (!existing) return;
+    const bubble = existing.querySelector(".message-bubble");
+    if (bubble) bubble.textContent = message.content;
+    const editedTag = existing.querySelector(".message-edited");
+    if (editedTag) editedTag.hidden = !message.edited_at;
+    const reactionsRow = existing.querySelector(".reactions-row");
+    if (reactionsRow) {
+        renderReactionsContainer(reactionsRow, message.id, message.reactions || []);
+    }
+}
+
+function removeMessageFromDom(messageId) {
+    const existing = els.messages.querySelector(
+        `.message-row[data-message-id="${messageId}"]`
+    );
+    if (existing) existing.remove();
+}
+
+function updateReactionsInDom(messageId, reactions) {
+    const existing = els.messages.querySelector(
+        `.message-row[data-message-id="${messageId}"]`
+    );
+    if (!existing) return;
+    const reactionsRow = existing.querySelector(".reactions-row");
+    if (reactionsRow) {
+        renderReactionsContainer(reactionsRow, messageId, reactions || []);
+    }
 }
 
 function appendSystemNotice(text) {
@@ -323,6 +501,12 @@ function connectWebSocket(room) {
             state.typingUsers.delete(payload.message.sender);
             renderTypingIndicator();
             appendMessage(payload.message);
+        } else if (payload.type === "message_updated" && payload.message) {
+            updateMessageInDom(payload.message);
+        } else if (payload.type === "message_deleted" && payload.message_id) {
+            removeMessageFromDom(payload.message_id);
+        } else if (payload.type === "reaction_updated" && payload.message_id) {
+            updateReactionsInDom(payload.message_id, payload.reactions);
         } else if (payload.type === "presence") {
             renderOnlineUsers(payload.online_users || []);
             if (payload.username && state.user && payload.username !== state.user.username) {
