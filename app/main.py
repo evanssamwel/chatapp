@@ -41,8 +41,10 @@ from app.schemas import (
     MessageUpdate,
     ReactionResponse,
     ReactionToggle,
+    ReadReceiptOut,
     RoomCreate,
     RoomOut,
+    RoomReadRequest,
     UserOut,
 )
 from app.ws import ConnectionManager
@@ -90,6 +92,38 @@ def get_current_user(
 
 def _serialize_message(row: dict) -> dict:
     return MessageOut.model_validate(row).model_dump(mode="json")
+
+
+def _serialize_read_receipt(row: dict) -> dict:
+    return ReadReceiptOut.model_validate(row).model_dump(mode="json")
+
+
+async def _broadcast_new_message(
+    room: dict,
+    saved: dict,
+    sender_user_id: int,
+    db: ChatRepository,
+    manager: ConnectionManager,
+) -> None:
+    room_id = room["id"]
+    serialized = _serialize_message(saved)
+
+    await run_in_threadpool(db.mark_room_read, room_id, sender_user_id, saved["id"])
+    await manager.broadcast(room_id, {"type": "message", "message": serialized})
+
+    activity = {
+        "type": "room_activity",
+        "room_id": room_id,
+        "room_name": room["name"],
+        "is_dm": bool(room.get("is_dm", False)),
+        "message": serialized,
+    }
+    if room.get("is_dm"):
+        member_ids = await run_in_threadpool(db.get_room_member_ids, room_id)
+        for uid in member_ids:
+            await manager.send_to_user(uid, activity)
+    else:
+        await manager.broadcast_all_users(activity)
 
 
 def _ensure_room_access(room_id: int, user_id: int, db: ChatRepository) -> dict:
@@ -199,10 +233,10 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
 
     @application.get("/api/rooms", response_model=list[RoomOut])
     def list_rooms(
-        _: dict = Depends(get_current_user),
+        current_user: dict = Depends(get_current_user),
         db: ChatRepository = Depends(get_repo),
     ) -> list[dict]:
-        return db.list_rooms()
+        return db.list_rooms(user_id=current_user["id"])
 
     @application.post(
         "/api/rooms",
@@ -282,6 +316,38 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
             query=q,
         )
 
+    @application.get("/api/rooms/{room_id}/reads", response_model=list[ReadReceiptOut])
+    def list_room_reads(
+        room_id: int,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+    ) -> list[dict]:
+        _ensure_room_access(room_id, current_user["id"], db)
+        return db.get_room_reads(room_id)
+
+    @application.post("/api/rooms/{room_id}/read", response_model=ReadReceiptOut)
+    async def mark_room_read(
+        room_id: int,
+        payload: RoomReadRequest | None = None,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+        manager: ConnectionManager = Depends(get_ws_manager),
+    ) -> dict:
+        await run_in_threadpool(_ensure_room_access, room_id, current_user["id"], db)
+        last_id = payload.last_read_message_id if payload is not None else None
+        receipt = await run_in_threadpool(
+            db.mark_room_read, room_id, current_user["id"], last_id
+        )
+        await manager.broadcast(
+            room_id,
+            {
+                "type": "read_receipt",
+                "room_id": room_id,
+                "receipt": _serialize_read_receipt(receipt),
+            },
+        )
+        return receipt
+
     @application.post(
         "/api/rooms/{room_id}/messages",
         response_model=MessageOut,
@@ -294,7 +360,9 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         db: ChatRepository = Depends(get_repo),
         manager: ConnectionManager = Depends(get_ws_manager),
     ) -> dict:
-        await run_in_threadpool(_ensure_room_access, room_id, current_user["id"], db)
+        room = await run_in_threadpool(
+            _ensure_room_access, room_id, current_user["id"], db
+        )
         saved = await run_in_threadpool(
             db.create_message,
             room_id,
@@ -302,10 +370,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
             payload.content,
             current_user["id"],
         )
-        await manager.broadcast(
-            room_id,
-            {"type": "message", "message": _serialize_message(saved)},
-        )
+        await _broadcast_new_message(room, saved, current_user["id"], db, manager)
         return saved
 
     @application.patch("/api/messages/{message_id}", response_model=MessageOut)
@@ -406,6 +471,47 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
         )
         return {"message_id": message_id, "reactions": reactions}
 
+    @application.websocket("/ws/user")
+    async def websocket_user_events(
+        websocket: WebSocket,
+        token: str | None = Query(default=None),
+    ) -> None:
+        db: ChatRepository = websocket.app.state.repo
+        manager: ConnectionManager = websocket.app.state.ws_manager
+
+        if not token:
+            await websocket.accept()
+            await websocket.close(code=4001, reason="Authentication required")
+            return
+
+        user = await run_in_threadpool(_resolve_user_from_token, token, db)
+        if user is None:
+            await websocket.accept()
+            await websocket.close(code=4001, reason="Invalid or expired token")
+            return
+
+        await manager.connect_user(user["id"], user["username"], websocket)
+        await manager.broadcast_all_users(
+            {
+                "type": "global_presence",
+                "online_usernames": manager.online_usernames(),
+            }
+        )
+
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            manager.disconnect_user(user["id"], websocket)
+            await manager.broadcast_all_users(
+                {
+                    "type": "global_presence",
+                    "online_usernames": manager.online_usernames(),
+                }
+            )
+
     @application.websocket("/ws/{room_id}")
     async def websocket_chat(
         websocket: WebSocket,
@@ -493,10 +599,7 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
                     raw_content,
                     user_id,
                 )
-                await manager.broadcast(
-                    room_id,
-                    {"type": "message", "message": _serialize_message(saved)},
-                )
+                await _broadcast_new_message(room, saved, user_id, db, manager)
         except WebSocketDisconnect:
             pass
         finally:

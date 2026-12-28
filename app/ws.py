@@ -12,10 +12,11 @@ class ClientConnection:
 
 
 class ConnectionManager:
-    """Manages active WebSocket connections grouped by chat room."""
+    """Manages room-scoped and user-scoped WebSocket connections."""
 
     def __init__(self) -> None:
         self._rooms: dict[int, list[ClientConnection]] = defaultdict(list)
+        self._users: dict[int, list[ClientConnection]] = defaultdict(list)
 
     async def connect(
         self, room_id: int, websocket: WebSocket, username: str
@@ -73,3 +74,46 @@ class ConnectionManager:
 
         for ws in stale:
             self.disconnect(room_id, ws)
+
+    async def connect_user(
+        self, user_id: int, username: str, websocket: WebSocket
+    ) -> None:
+        await websocket.accept()
+        self._users[user_id].append(
+            ClientConnection(websocket=websocket, username=username)
+        )
+
+    def disconnect_user(self, user_id: int, websocket: WebSocket) -> None:
+        connections = self._users.get(user_id)
+        if not connections:
+            return
+        remaining = [c for c in connections if c.websocket is not websocket]
+        if remaining:
+            self._users[user_id] = remaining
+        else:
+            self._users.pop(user_id, None)
+
+    def online_usernames(self) -> list[str]:
+        seen: set[str] = set()
+        usernames: list[str] = []
+        for conns in self._users.values():
+            for conn in conns:
+                if conn.username not in seen:
+                    seen.add(conn.username)
+                    usernames.append(conn.username)
+        return sorted(usernames)
+
+    async def send_to_user(self, user_id: int, payload: dict[str, Any]) -> None:
+        connections = list(self._users.get(user_id, []))
+        stale: list[WebSocket] = []
+        for conn in connections:
+            try:
+                await conn.websocket.send_json(payload)
+            except Exception:
+                stale.append(conn.websocket)
+        for ws in stale:
+            self.disconnect_user(user_id, ws)
+
+    async def broadcast_all_users(self, payload: dict[str, Any]) -> None:
+        for user_id in list(self._users.keys()):
+            await self.send_to_user(user_id, payload)
