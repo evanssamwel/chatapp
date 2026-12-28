@@ -378,6 +378,113 @@ body {
     border-top-right-radius: 4px;
 }
 
+.message-edited {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-style: italic;
+}
+
+.message-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+}
+
+.message-row:hover .message-actions,
+.message-row:focus-within .message-actions {
+    opacity: 1;
+}
+
+.action-chip {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.action-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--text-muted);
+}
+
+.action-chip.danger:hover {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.5);
+}
+
+.reactions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.reaction-pill:hover {
+    border-color: var(--text-muted);
+}
+
+.reaction-pill.active {
+    background-color: var(--accent-soft);
+    border-color: rgba(59, 130, 246, 0.6);
+    color: #bfdbfe;
+}
+
+.inline-edit-form {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    width: 100%;
+    min-width: 220px;
+}
+
+.inline-edit-form input {
+    flex: 1;
+    background-color: var(--bg-input);
+    border: 1px solid var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+}
+
+.inline-edit-form button {
+    border: none;
+    border-radius: var(--radius-sm);
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    background-color: var(--accent);
+    color: white;
+}
+
+.inline-edit-form button.cancel-btn {
+    background-color: var(--bg-surface);
+    color: var(--text-secondary);
+}
+
 .system-event {
     align-self: center;
     font-size: 12px;

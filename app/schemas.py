@@ -80,6 +80,29 @@ class DMRoomOut(BaseModel):
     created_at: datetime
 
 
+class ReactionSummary(BaseModel):
+    emoji: str
+    count: int
+    users: list[str]
+
+
+class ReactionToggle(BaseModel):
+    emoji: str = Field(..., min_length=1, max_length=16)
+
+    @field_validator("emoji")
+    @classmethod
+    def strip_emoji(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Emoji cannot be blank")
+        return cleaned
+
+
+class ReactionResponse(BaseModel):
+    message_id: int
+    reactions: list[ReactionSummary]
+
+
 class MessageCreate(BaseModel):
     content: str = Field(..., min_length=1, max_length=2000)
 
@@ -92,10 +115,16 @@ class MessageCreate(BaseModel):
         return cleaned
 
 
+class MessageUpdate(MessageCreate):
+    pass
+
+
 class MessageOut(BaseModel):
     id: int
     room_id: int
     user_id: int | None = None
     sender: str
     content: str
+    edited_at: datetime | None = None
     created_at: datetime
+    reactions: list[ReactionSummary] = Field(default_factory=list)

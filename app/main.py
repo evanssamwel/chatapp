@@ -38,6 +38,9 @@ from app.schemas import (
     DMRoomOut,
     MessageCreate,
     MessageOut,
+    MessageUpdate,
+    ReactionResponse,
+    ReactionToggle,
     RoomCreate,
     RoomOut,
     UserOut,
@@ -297,6 +300,104 @@ def create_app(repository: ChatRepository | None = None) -> FastAPI:
             {"type": "message", "message": _serialize_message(saved)},
         )
         return saved
+
+    @application.patch("/api/messages/{message_id}", response_model=MessageOut)
+    async def edit_message(
+        message_id: int,
+        payload: MessageUpdate,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+        manager: ConnectionManager = Depends(get_ws_manager),
+    ) -> dict:
+        message = await run_in_threadpool(db.get_message, message_id)
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Message {message_id} not found",
+            )
+        await run_in_threadpool(
+            _ensure_room_access, message["room_id"], current_user["id"], db
+        )
+        if message.get("user_id") != current_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only edit your own messages",
+            )
+        updated = await run_in_threadpool(db.update_message, message_id, payload.content)
+        assert updated is not None
+        await manager.broadcast(
+            updated["room_id"],
+            {"type": "message_updated", "message": _serialize_message(updated)},
+        )
+        return updated
+
+    @application.delete(
+        "/api/messages/{message_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    async def delete_message(
+        message_id: int,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+        manager: ConnectionManager = Depends(get_ws_manager),
+    ) -> None:
+        message = await run_in_threadpool(db.get_message, message_id)
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Message {message_id} not found",
+            )
+        await run_in_threadpool(
+            _ensure_room_access, message["room_id"], current_user["id"], db
+        )
+        if message.get("user_id") != current_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only delete your own messages",
+            )
+        await run_in_threadpool(db.delete_message, message_id)
+        await manager.broadcast(
+            message["room_id"],
+            {
+                "type": "message_deleted",
+                "message_id": message_id,
+                "room_id": message["room_id"],
+            },
+        )
+
+    @application.post(
+        "/api/messages/{message_id}/reactions",
+        response_model=ReactionResponse,
+    )
+    async def toggle_reaction(
+        message_id: int,
+        payload: ReactionToggle,
+        current_user: dict = Depends(get_current_user),
+        db: ChatRepository = Depends(get_repo),
+        manager: ConnectionManager = Depends(get_ws_manager),
+    ) -> dict:
+        message = await run_in_threadpool(db.get_message, message_id)
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Message {message_id} not found",
+            )
+        await run_in_threadpool(
+            _ensure_room_access, message["room_id"], current_user["id"], db
+        )
+        reactions = await run_in_threadpool(
+            db.toggle_reaction, message_id, current_user["id"], payload.emoji
+        )
+        await manager.broadcast(
+            message["room_id"],
+            {
+                "type": "reaction_updated",
+                "message_id": message_id,
+                "room_id": message["room_id"],
+                "reactions": reactions,
+            },
+        )
+        return {"message_id": message_id, "reactions": reactions}
 
     @application.websocket("/ws/{room_id}")
     async def websocket_chat(

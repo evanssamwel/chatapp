@@ -16,6 +16,7 @@ class InMemoryRepository:
         self._rooms: list[dict[str, Any]] = []
         self._room_members: set[tuple[int, int]] = set()
         self._messages: list[dict[str, Any]] = []
+        self._reactions: list[tuple[int, int, str]] = []
         self._user_seq = 0
         self._room_seq = 0
         self._msg_seq = 0
@@ -159,9 +160,32 @@ class InMemoryRepository:
             )
         return results
 
+    def _reactions_for(self, message_id: int) -> list[dict[str, Any]]:
+        grouped: dict[str, list[str]] = {}
+        for mid, uid, emoji in self._reactions:
+            if mid != message_id:
+                continue
+            user = self.get_user_by_id(uid)
+            if user is None:
+                continue
+            grouped.setdefault(emoji, []).append(user["username"])
+        return [
+            {"emoji": emoji, "count": len(users), "users": users}
+            for emoji, users in grouped.items()
+        ]
+
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
-        room_messages = [m for m in self._messages if m["room_id"] == room_id]
-        return room_messages[-limit:]
+        room_messages = [m for m in self._messages if m["room_id"] == room_id][-limit:]
+        return [
+            {**m, "reactions": self._reactions_for(m["id"])}
+            for m in room_messages
+        ]
+
+    def get_message(self, message_id: int) -> dict[str, Any] | None:
+        for msg in self._messages:
+            if msg["id"] == message_id:
+                return {**msg, "reactions": self._reactions_for(msg["id"])}
+        return None
 
     def create_message(
         self,
@@ -177,10 +201,37 @@ class InMemoryRepository:
             "user_id": user_id,
             "sender": sender,
             "content": content,
+            "edited_at": None,
             "created_at": datetime.now(timezone.utc),
         }
         self._messages.append(message)
-        return message
+        return {**message, "reactions": []}
+
+    def update_message(self, message_id: int, content: str) -> dict[str, Any] | None:
+        for msg in self._messages:
+            if msg["id"] == message_id:
+                msg["content"] = content
+                msg["edited_at"] = datetime.now(timezone.utc)
+                return {**msg, "reactions": self._reactions_for(msg["id"])}
+        return None
+
+    def delete_message(self, message_id: int) -> bool:
+        for idx, msg in enumerate(self._messages):
+            if msg["id"] == message_id:
+                self._messages.pop(idx)
+                self._reactions = [r for r in self._reactions if r[0] != message_id]
+                return True
+        return False
+
+    def toggle_reaction(
+        self, message_id: int, user_id: int, emoji: str
+    ) -> list[dict[str, Any]]:
+        key = (message_id, user_id, emoji)
+        if key in self._reactions:
+            self._reactions.remove(key)
+        else:
+            self._reactions.append(key)
+        return self._reactions_for(message_id)
 
 
 @pytest.fixture
@@ -433,3 +484,87 @@ def test_direct_messages_privacy_and_realtime(client: TestClient) -> None:
             ws_a.send_json({"type": "message", "content": "Private hello!"})
             assert ws_a.receive_json()["message"]["content"] == "Private hello!"
             assert ws_b.receive_json()["message"]["content"] == "Private hello!"
+
+
+def test_message_edit_delete_and_reactions(client: TestClient) -> None:
+    alice = register_user(client, "alice")
+    bob = register_user(client, "bob")
+    alice_h = auth_headers(alice["access_token"])
+    bob_h = auth_headers(bob["access_token"])
+
+    with client.websocket_connect(f"/ws/1?token={bob['access_token']}") as ws_bob:
+        ws_bob.receive_json()  # join presence
+
+        created = client.post(
+            "/api/rooms/1/messages",
+            headers=alice_h,
+            json={"content": "Original message"},
+        )
+        assert created.status_code == 201
+        msg_id = created.json()["id"]
+        assert ws_bob.receive_json()["type"] == "message"
+
+        # Bob cannot edit or delete Alice's message
+        assert (
+            client.patch(
+                f"/api/messages/{msg_id}",
+                headers=bob_h,
+                json={"content": "Hacked"},
+            ).status_code
+            == 403
+        )
+        assert client.delete(f"/api/messages/{msg_id}", headers=bob_h).status_code == 403
+
+        # Bob reacts with 👍, Alice reacts with 👍, then Bob toggles it off
+        r1 = client.post(
+            f"/api/messages/{msg_id}/reactions",
+            headers=bob_h,
+            json={"emoji": "👍"},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["reactions"] == [{"emoji": "👍", "count": 1, "users": ["bob"]}]
+        ws_r1 = ws_bob.receive_json()
+        assert ws_r1["type"] == "reaction_updated"
+        assert ws_r1["reactions"][0]["count"] == 1
+
+        r2 = client.post(
+            f"/api/messages/{msg_id}/reactions",
+            headers=alice_h,
+            json={"emoji": "👍"},
+        )
+        assert r2.json()["reactions"] == [
+            {"emoji": "👍", "count": 2, "users": ["bob", "alice"]}
+        ]
+        assert ws_bob.receive_json()["type"] == "reaction_updated"
+
+        r3 = client.post(
+            f"/api/messages/{msg_id}/reactions",
+            headers=bob_h,
+            json={"emoji": "👍"},
+        )
+        assert r3.json()["reactions"] == [{"emoji": "👍", "count": 1, "users": ["alice"]}]
+        assert ws_bob.receive_json()["type"] == "reaction_updated"
+
+        # Alice edits her message
+        edited = client.patch(
+            f"/api/messages/{msg_id}",
+            headers=alice_h,
+            json={"content": "Edited message"},
+        )
+        assert edited.status_code == 200
+        assert edited.json()["content"] == "Edited message"
+        assert edited.json()["edited_at"] is not None
+        assert edited.json()["reactions"] == [
+            {"emoji": "👍", "count": 1, "users": ["alice"]}
+        ]
+        ws_edit = ws_bob.receive_json()
+        assert ws_edit["type"] == "message_updated"
+        assert ws_edit["message"]["content"] == "Edited message"
+
+        # Alice deletes her message
+        deleted = client.delete(f"/api/messages/{msg_id}", headers=alice_h)
+        assert deleted.status_code == 204
+        ws_del = ws_bob.receive_json()
+        assert ws_del == {"type": "message_deleted", "message_id": msg_id, "room_id": 1}
+
+    assert client.get("/api/rooms/1/messages", headers=alice_h).json() == []
