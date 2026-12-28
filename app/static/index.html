@@ -2,30 +2,104 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>user2</title>
-    <link rel="stylesheet" type ="text/css" href="style.css">
-    
-    
+    <title>OnlineChat</title>
+    <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-    <div class=" container">
-        <div class="header">
-            <h1>OnlineChat</h1>
-            <div class="body">
-                <p>Hello</p>
-                <p class="message user_message">Hi</p>
+    <div class="app-shell">
+        <aside class="sidebar">
+            <div class="brand">
+                <div class="brand-logo" aria-hidden="true">#</div>
+                <div>
+                    <h1>OnlineChat</h1>
+                    <p class="brand-subtitle">FastAPI + Postgres</p>
+                </div>
             </div>
-            <div class="footer">
-                <form>
-                    <input id="message" type="text" name="">
-                    <button>SEND</button>
+
+            <section class="sidebar-section">
+                <div class="section-header">
+                    <h2>Rooms</h2>
+                </div>
+                <ul id="room-list" class="room-list" aria-label="Chat rooms"></ul>
+                <form id="create-room-form" class="create-room-form">
+                    <input
+                        id="new-room-input"
+                        type="text"
+                        placeholder="New room name..."
+                        maxlength="64"
+                        autocomplete="off"
+                        required
+                    >
+                    <button type="submit" title="Create room">+</button>
                 </form>
+                <p id="room-error" class="inline-error" role="alert" hidden></p>
+            </section>
+
+            <section class="sidebar-section online-section">
+                <div class="section-header">
+                    <h2>Online</h2>
+                    <span id="online-count" class="count-pill">0</span>
+                </div>
+                <ul id="online-list" class="online-list" aria-label="Online users"></ul>
+            </section>
+
+            <div class="user-card">
+                <div class="user-info">
+                    <span class="status-dot online" aria-hidden="true"></span>
+                    <span id="current-username" class="username-label">anonymous</span>
+                </div>
+                <button id="change-user-btn" type="button" class="ghost-btn">Change</button>
             </div>
+        </aside>
+
+        <main class="chat-panel">
+            <header class="chat-header">
+                <div>
+                    <h2 id="active-room-name"># general</h2>
+                    <p id="active-room-description" class="room-description">Select a room to start chatting</p>
+                </div>
+                <div id="connection-status" class="connection-pill disconnected">Disconnected</div>
+            </header>
+
+            <section id="messages" class="messages" aria-live="polite"></section>
+
+            <div id="typing-indicator" class="typing-indicator" aria-live="polite"></div>
+
+            <footer class="composer-bar">
+                <form id="message-form" class="composer-form">
+                    <input
+                        id="message-input"
+                        type="text"
+                        placeholder="Write a message..."
+                        maxlength="2000"
+                        autocomplete="off"
+                        disabled
+                    >
+                    <button id="send-btn" type="submit" disabled>Send</button>
+                </form>
+            </footer>
+        </main>
+    </div>
+
+    <div id="username-modal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+            <h2 id="modal-title">Choose a display name</h2>
+            <p class="modal-subtitle">Pick the name others will see in the chat rooms.</p>
+            <form id="username-form" class="modal-form">
+                <input
+                    id="username-input"
+                    type="text"
+                    placeholder="e.g. evans"
+                    maxlength="64"
+                    autocomplete="off"
+                    required
+                >
+                <button type="submit">Join Chat</button>
+            </form>
         </div>
     </div>
 
-    <script type="module" src="app.js"></script>
-    </body>
+    <script type="module" src="/static/app.js"></script>
+</body>
 </html>
