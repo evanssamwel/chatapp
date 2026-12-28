@@ -18,5 +18,22 @@ services:
       timeout: 5s
       retries: 10
 
+  app:
+    build: .
+    container_name: chatapp-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-chatapp}:${POSTGRES_PASSWORD:-chatapp_dev_password}@postgres:5432/${POSTGRES_DB:-chatapp}
+      AUTH_SECRET: ${AUTH_SECRET:-dev-change-me-in-production}
+      AUTH_TOKEN_TTL_SECONDS: ${AUTH_TOKEN_TTL_SECONDS:-604800}
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - uploads_data:/app/uploads
+
 volumes:
   postgres_data:
+  uploads_data:
