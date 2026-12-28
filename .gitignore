@@ -10,6 +10,9 @@ venv/
 .env
 .env.local
 
+# User uploads
+uploads/
+
 # Editors / OS
 .vscode/
 .idea/

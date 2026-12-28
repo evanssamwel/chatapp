@@ -56,6 +56,10 @@ class ChatRepository(Protocol):
         sender: str,
         content: str,
         user_id: int | None = None,
+        reply_to_id: int | None = None,
+        attachment_url: str | None = None,
+        attachment_name: str | None = None,
+        attachment_type: str | None = None,
     ) -> dict[str, Any]: ...
     def update_message(self, message_id: int, content: str) -> dict[str, Any] | None: ...
     def delete_message(self, message_id: int) -> bool: ...
@@ -182,7 +186,7 @@ class PostgresRepository:
         cur.execute(
             """
             SELECT DISTINCT ON (room_id)
-                id, room_id, sender, content, created_at
+                id, room_id, sender, content, attachment_name, created_at
             FROM messages
             WHERE room_id = ANY(%s)
             ORDER BY room_id, created_at DESC, id DESC
@@ -193,7 +197,8 @@ class PostgresRepository:
             row["room_id"]: {
                 "id": row["id"],
                 "sender": row["sender"],
-                "content": row["content"],
+                "content": row["content"]
+                or (f"📎 {row['attachment_name']}" if row["attachment_name"] else ""),
                 "created_at": row["created_at"],
             }
             for row in cur.fetchall()
@@ -498,6 +503,41 @@ class PostgresRepository:
             ]
         return result
 
+    def _hydrate_messages(
+        self, cur: Any, rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        reactions_map = self._fetch_reactions_by_message(cur, [m["id"] for m in rows])
+        hydrated: list[dict[str, Any]] = []
+        for row in rows:
+            reply_to = None
+            if row.get("reply_to_id") and row.get("reply_sender") is not None:
+                reply_to = {
+                    "id": row["reply_to_id"],
+                    "sender": row["reply_sender"],
+                    "content": row["reply_content"] or "",
+                    "attachment_name": row["reply_attachment_name"],
+                }
+            hydrated.append(
+                {
+                    "id": row["id"],
+                    "room_id": row["room_id"],
+                    "user_id": row["user_id"],
+                    "sender": row["sender"],
+                    "content": row["content"],
+                    "reply_to_id": row["reply_to_id"],
+                    "reply_to": reply_to,
+                    "attachment_url": row["attachment_url"],
+                    "attachment_name": row["attachment_name"],
+                    "attachment_type": row["attachment_type"],
+                    "edited_at": row["edited_at"],
+                    "created_at": row["created_at"],
+                    "reactions": reactions_map.get(row["id"], []),
+                }
+            )
+        return hydrated
+
     def list_messages(
         self,
         room_id: int,
@@ -505,18 +545,20 @@ class PostgresRepository:
         before_id: int | None = None,
         query: str | None = None,
     ) -> list[dict[str, Any]]:
-        conditions = ["room_id = %s"]
+        conditions = ["m.room_id = %s"]
         params: list[Any] = [room_id]
 
         if before_id is not None:
-            conditions.append("id < %s")
+            conditions.append("m.id < %s")
             params.append(before_id)
 
         cleaned_query = query.strip() if query else ""
         if cleaned_query:
             pattern = f"%{cleaned_query}%"
-            conditions.append("(content ILIKE %s OR sender ILIKE %s)")
-            params.extend([pattern, pattern])
+            conditions.append(
+                "(m.content ILIKE %s OR m.sender ILIKE %s OR COALESCE(m.attachment_name, '') ILIKE %s)"
+            )
+            params.extend([pattern, pattern, pattern])
 
         where_clause = " AND ".join(conditions)
         params.append(limit)
@@ -526,25 +568,34 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT id, room_id, user_id, sender, content, edited_at, created_at
+                    SELECT *
                     FROM (
-                        SELECT id, room_id, user_id, sender, content, edited_at, created_at
-                        FROM messages
+                        SELECT
+                            m.id,
+                            m.room_id,
+                            m.user_id,
+                            m.sender,
+                            m.content,
+                            m.reply_to_id,
+                            m.attachment_url,
+                            m.attachment_name,
+                            m.attachment_type,
+                            m.edited_at,
+                            m.created_at,
+                            p.sender AS reply_sender,
+                            p.content AS reply_content,
+                            p.attachment_name AS reply_attachment_name
+                        FROM messages m
+                        LEFT JOIN messages p ON p.id = m.reply_to_id
                         WHERE {where_clause}
-                        ORDER BY created_at DESC, id DESC
+                        ORDER BY m.created_at DESC, m.id DESC
                         LIMIT %s
                     ) AS recent
                     ORDER BY created_at ASC, id ASC
                     """,
                     tuple(params),
                 )
-                messages = list(cur.fetchall())
-                reactions_map = self._fetch_reactions_by_message(
-                    cur, [m["id"] for m in messages]
-                )
-                for msg in messages:
-                    msg["reactions"] = reactions_map.get(msg["id"], [])
-                return messages
+                return self._hydrate_messages(cur, list(cur.fetchall()))
 
     def get_message(self, message_id: int) -> dict[str, Any] | None:
         pool = self._require_pool()
@@ -552,18 +603,31 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, room_id, user_id, sender, content, edited_at, created_at
-                    FROM messages
-                    WHERE id = %s
+                    SELECT
+                        m.id,
+                        m.room_id,
+                        m.user_id,
+                        m.sender,
+                        m.content,
+                        m.reply_to_id,
+                        m.attachment_url,
+                        m.attachment_name,
+                        m.attachment_type,
+                        m.edited_at,
+                        m.created_at,
+                        p.sender AS reply_sender,
+                        p.content AS reply_content,
+                        p.attachment_name AS reply_attachment_name
+                    FROM messages m
+                    LEFT JOIN messages p ON p.id = m.reply_to_id
+                    WHERE m.id = %s
                     """,
                     (message_id,),
                 )
-                msg = cur.fetchone()
-                if msg is None:
+                row = cur.fetchone()
+                if row is None:
                     return None
-                reactions_map = self._fetch_reactions_by_message(cur, [message_id])
-                msg["reactions"] = reactions_map.get(message_id, [])
-                return msg
+                return self._hydrate_messages(cur, [row])[0]
 
     def create_message(
         self,
@@ -571,23 +635,70 @@ class PostgresRepository:
         sender: str,
         content: str,
         user_id: int | None = None,
+        reply_to_id: int | None = None,
+        attachment_url: str | None = None,
+        attachment_name: str | None = None,
+        attachment_type: str | None = None,
     ) -> dict[str, Any]:
         pool = self._require_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO messages (room_id, user_id, sender, content)
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING id, room_id, user_id, sender, content, edited_at, created_at
+                    INSERT INTO messages (
+                        room_id,
+                        user_id,
+                        sender,
+                        content,
+                        reply_to_id,
+                        attachment_url,
+                        attachment_name,
+                        attachment_type
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (room_id, user_id, sender, content),
+                    (
+                        room_id,
+                        user_id,
+                        sender,
+                        content,
+                        reply_to_id,
+                        attachment_url,
+                        attachment_name,
+                        attachment_type,
+                    ),
                 )
-                message = cur.fetchone()
+                inserted = cur.fetchone()
+                assert inserted is not None
+                cur.execute(
+                    """
+                    SELECT
+                        m.id,
+                        m.room_id,
+                        m.user_id,
+                        m.sender,
+                        m.content,
+                        m.reply_to_id,
+                        m.attachment_url,
+                        m.attachment_name,
+                        m.attachment_type,
+                        m.edited_at,
+                        m.created_at,
+                        p.sender AS reply_sender,
+                        p.content AS reply_content,
+                        p.attachment_name AS reply_attachment_name
+                    FROM messages m
+                    LEFT JOIN messages p ON p.id = m.reply_to_id
+                    WHERE m.id = %s
+                    """,
+                    (inserted["id"],),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                hydrated = self._hydrate_messages(cur, [row])[0]
             conn.commit()
-            assert message is not None
-            message["reactions"] = []
-            return message
+            return hydrated
 
     def update_message(self, message_id: int, content: str) -> dict[str, Any] | None:
         pool = self._require_pool()
@@ -598,18 +709,42 @@ class PostgresRepository:
                     UPDATE messages
                     SET content = %s, edited_at = NOW()
                     WHERE id = %s
-                    RETURNING id, room_id, user_id, sender, content, edited_at, created_at
+                    RETURNING id
                     """,
                     (content, message_id),
                 )
-                message = cur.fetchone()
-                if message is None:
+                updated = cur.fetchone()
+                if updated is None:
                     conn.rollback()
                     return None
-                reactions_map = self._fetch_reactions_by_message(cur, [message_id])
-                message["reactions"] = reactions_map.get(message_id, [])
+                cur.execute(
+                    """
+                    SELECT
+                        m.id,
+                        m.room_id,
+                        m.user_id,
+                        m.sender,
+                        m.content,
+                        m.reply_to_id,
+                        m.attachment_url,
+                        m.attachment_name,
+                        m.attachment_type,
+                        m.edited_at,
+                        m.created_at,
+                        p.sender AS reply_sender,
+                        p.content AS reply_content,
+                        p.attachment_name AS reply_attachment_name
+                    FROM messages m
+                    LEFT JOIN messages p ON p.id = m.reply_to_id
+                    WHERE m.id = %s
+                    """,
+                    (message_id,),
+                )
+                row = cur.fetchone()
+                assert row is not None
+                hydrated = self._hydrate_messages(cur, [row])[0]
             conn.commit()
-            return message
+            return hydrated
 
     def delete_message(self, message_id: int) -> bool:
         pool = self._require_pool()

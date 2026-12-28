@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS messages (
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     sender VARCHAR(64) NOT NULL,
     content TEXT NOT NULL,
+    reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    attachment_url TEXT,
+    attachment_name VARCHAR(255),
+    attachment_type VARCHAR(100),
     edited_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -47,6 +51,18 @@ ALTER TABLE messages
 
 ALTER TABLE messages
     ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
+
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS reply_to_id INTEGER REFERENCES messages(id) ON DELETE SET NULL;
+
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS attachment_url TEXT;
+
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS attachment_name VARCHAR(255);
+
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS attachment_type VARCHAR(100);
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_created
     ON messages (room_id, created_at DESC, id DESC);
