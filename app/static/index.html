@@ -66,10 +66,13 @@
             </section>
 
             <div class="user-card">
-                <div class="user-info">
-                    <span class="status-dot online" aria-hidden="true"></span>
-                    <span id="current-username" class="username-label">Not signed in</span>
-                </div>
+                <button id="edit-profile-btn" type="button" class="user-profile-trigger" title="Edit profile">
+                    <span id="current-user-avatar" class="avatar avatar-sm">?</span>
+                    <span class="user-meta-stack">
+                        <span id="current-username" class="username-label">Not signed in</span>
+                        <span id="current-user-bio" class="user-bio-preview">Set a status...</span>
+                    </span>
+                </button>
                 <button id="sign-out-btn" type="button" class="ghost-btn">Sign out</button>
             </div>
         </aside>
@@ -164,6 +167,28 @@
                 >
                 <p id="auth-error" class="inline-error" role="alert" hidden></p>
                 <button id="auth-submit-btn" type="submit">Sign In</button>
+            </form>
+        </div>
+    </div>
+
+    <div id="profile-modal" class="modal-backdrop" hidden>
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="profile-modal-title">
+            <h2 id="profile-modal-title">Edit profile</h2>
+            <p class="modal-subtitle">Customize your avatar color and status bio.</p>
+            <form id="profile-form" class="modal-form">
+                <input
+                    id="profile-bio-input"
+                    type="text"
+                    placeholder="Your status or bio (max 160 chars)"
+                    maxlength="160"
+                    autocomplete="off"
+                >
+                <div id="color-swatches" class="color-swatches" role="radiogroup" aria-label="Avatar color"></div>
+                <p id="profile-error" class="inline-error" role="alert" hidden></p>
+                <div class="modal-actions-row">
+                    <button id="cancel-profile-btn" type="button" class="ghost-btn">Cancel</button>
+                    <button type="submit">Save Profile</button>
+                </div>
             </form>
         </div>
     </div>
