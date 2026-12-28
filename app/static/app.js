@@ -13,7 +13,10 @@ const state = {
     hasMoreMessages: false,
     searchQuery: "",
     searchTimer: null,
+    roomReads: {},
     socket: null,
+    userSocket: null,
+    userReconnectTimer: null,
     reconnectTimer: null,
     typingUsers: new Set(),
     typingTimer: null,
@@ -54,6 +57,7 @@ const els = {
     authPassword: document.getElementById("auth-password"),
     authError: document.getElementById("auth-error"),
     authSubmitBtn: document.getElementById("auth-submit-btn"),
+    toastContainer: document.getElementById("toast-container"),
 };
 
 function formatTime(isoString) {
@@ -144,12 +148,15 @@ function closeAuthModal() {
 
 function handleSignOut(notice = "") {
     closeSocket();
+    closeUserSocket();
     state.token = "";
     state.user = null;
     state.rooms = [];
     state.dms = [];
     state.activeRoom = null;
+    state.roomReads = {};
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    document.title = "OnlineChat";
     els.currentUsername.textContent = "Not signed in";
     els.roomList.innerHTML = "";
     els.dmList.innerHTML = "";
@@ -169,6 +176,37 @@ function getRoomLabel(room) {
     return `# ${room.name}`;
 }
 
+function updateDocumentTitle() {
+    const totalUnread =
+        state.rooms.reduce((sum, r) => sum + (r.unread_count || 0), 0) +
+        state.dms.reduce((sum, d) => sum + (d.unread_count || 0), 0);
+    document.title = totalUnread > 0 ? `(${totalUnread}) OnlineChat` : "OnlineChat";
+}
+
+function showToast(title, body, onClick) {
+    const toast = document.createElement("button");
+    toast.type = "button";
+    toast.className = "toast-item";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "toast-title";
+    titleEl.textContent = title;
+
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "toast-body";
+    bodyEl.textContent = body;
+
+    toast.appendChild(titleEl);
+    toast.appendChild(bodyEl);
+    toast.addEventListener("click", () => {
+        toast.remove();
+        if (onClick) onClick();
+    });
+
+    els.toastContainer.appendChild(toast);
+    setTimeout(() => toast.remove(), 4500);
+}
+
 function renderRooms() {
     els.roomList.innerHTML = "";
     for (const room of state.rooms) {
@@ -179,11 +217,27 @@ function renderRooms() {
         if (state.activeRoom && state.activeRoom.id === room.id) {
             button.classList.add("active");
         }
-        button.textContent = `# ${room.name}`;
+
+        const main = document.createElement("span");
+        main.className = "room-item-main";
+        const title = document.createElement("span");
+        title.className = "room-item-title";
+        title.textContent = `# ${room.name}`;
+        main.appendChild(title);
+        button.appendChild(main);
+
+        if (room.unread_count > 0) {
+            const badge = document.createElement("span");
+            badge.className = "unread-badge";
+            badge.textContent = room.unread_count > 99 ? "99+" : String(room.unread_count);
+            button.appendChild(badge);
+        }
+
         button.addEventListener("click", () => selectRoom(room));
         li.appendChild(button);
         els.roomList.appendChild(li);
     }
+    updateDocumentTitle();
 }
 
 function renderDms() {
@@ -196,11 +250,40 @@ function renderDms() {
         if (state.activeRoom && state.activeRoom.id === dm.id) {
             button.classList.add("active");
         }
-        button.textContent = `@ ${dm.other_user.username}`;
+
+        const main = document.createElement("span");
+        main.className = "room-item-main";
+
+        const title = document.createElement("span");
+        title.className = "room-item-title";
+        title.textContent = `@ ${dm.other_user.username}`;
+        main.appendChild(title);
+
+        if (dm.last_message && dm.last_message.content) {
+            const preview = document.createElement("span");
+            preview.className = "room-preview";
+            const prefix =
+                state.user && dm.last_message.sender === state.user.username
+                    ? "You: "
+                    : "";
+            preview.textContent = `${prefix}${dm.last_message.content}`;
+            main.appendChild(preview);
+        }
+
+        button.appendChild(main);
+
+        if (dm.unread_count > 0) {
+            const badge = document.createElement("span");
+            badge.className = "unread-badge";
+            badge.textContent = dm.unread_count > 99 ? "99+" : String(dm.unread_count);
+            button.appendChild(badge);
+        }
+
         button.addEventListener("click", () => selectRoom(dm));
         li.appendChild(button);
         els.dmList.appendChild(li);
     }
+    updateDocumentTitle();
 }
 
 function renderOnlineUsers(users) {
@@ -410,14 +493,84 @@ function createMessageElement(message) {
     row.appendChild(meta);
     row.appendChild(bubble);
     row.appendChild(reactionsRow);
+
+    if (isOwn) {
+        const readEl = document.createElement("div");
+        readEl.className = "read-status";
+        row.appendChild(readEl);
+    }
+
     row.appendChild(actions);
     return row;
+}
+
+function refreshReadIndicators() {
+    if (!state.user) return;
+    const otherReads = Object.values(state.roomReads).filter(
+        (r) => r.user_id !== state.user.id
+    );
+    const maxSeenId = otherReads.reduce(
+        (max, r) => Math.max(max, r.last_read_message_id || 0),
+        0
+    );
+
+    const ownRows = els.messages.querySelectorAll(".message-row.own");
+    ownRows.forEach((row) => {
+        const statusEl = row.querySelector(".read-status");
+        if (!statusEl) return;
+        const msgId = Number(row.dataset.messageId || 0);
+        if (maxSeenId >= msgId && msgId > 0) {
+            statusEl.textContent = "✓✓ Seen";
+            statusEl.className = "read-status seen";
+        } else {
+            statusEl.textContent = "✓ Sent";
+            statusEl.className = "read-status";
+        }
+    });
+}
+
+async function markActiveRoomRead(lastMessageId = null) {
+    if (!state.activeRoom || !state.token) return;
+    const roomId = state.activeRoom.id;
+    const targetRoom =
+        state.rooms.find((r) => r.id === roomId) ||
+        state.dms.find((d) => d.id === roomId);
+    if (targetRoom) {
+        targetRoom.unread_count = 0;
+        renderRooms();
+        renderDms();
+    }
+    try {
+        await apiFetch(`/api/rooms/${roomId}/read`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ last_read_message_id: lastMessageId }),
+        });
+    } catch {
+        // Ignore transient errors
+    }
+}
+
+async function loadRoomReads(room) {
+    state.roomReads = {};
+    try {
+        const res = await apiFetch(`/api/rooms/${room.id}/reads`);
+        if (!res.ok) return;
+        const reads = await res.json();
+        for (const receipt of reads) {
+            state.roomReads[receipt.user_id] = receipt;
+        }
+        refreshReadIndicators();
+    } catch {
+        // Ignore transient errors
+    }
 }
 
 function appendMessage(message) {
     clearEmptyState();
     const row = createMessageElement(message);
     els.messages.appendChild(row);
+    refreshReadIndicators();
     scrollToBottom();
 }
 
@@ -461,6 +614,100 @@ function appendSystemNotice(text) {
     notice.textContent = text;
     els.messages.appendChild(notice);
     scrollToBottom();
+}
+
+function closeUserSocket() {
+    clearTimeout(state.userReconnectTimer);
+    state.userReconnectTimer = null;
+    if (state.userSocket) {
+        state.userSocket.close();
+        state.userSocket = null;
+    }
+}
+
+async function handleRoomActivity(payload) {
+    const msg = payload.message;
+    if (!msg) return;
+    const isFromMe = state.user && msg.user_id === state.user.id;
+    const isCurrentRoom = state.activeRoom && state.activeRoom.id === payload.room_id;
+
+    if (payload.is_dm) {
+        let dm = state.dms.find((d) => d.id === payload.room_id);
+        if (!dm) {
+            await loadDms();
+            dm = state.dms.find((d) => d.id === payload.room_id);
+        }
+        if (dm) {
+            dm.last_message = {
+                id: msg.id,
+                sender: msg.sender,
+                content: msg.content,
+                created_at: msg.created_at,
+            };
+            if (!isCurrentRoom && !isFromMe) {
+                dm.unread_count = (dm.unread_count || 0) + 1;
+            }
+            state.dms = [dm, ...state.dms.filter((d) => d.id !== dm.id)];
+            renderDms();
+            if (!isCurrentRoom && !isFromMe) {
+                showToast(`@${msg.sender}`, msg.content, () => selectRoom(dm));
+            }
+        }
+    } else {
+        const room = state.rooms.find((r) => r.id === payload.room_id);
+        if (room) {
+            room.last_message = {
+                id: msg.id,
+                sender: msg.sender,
+                content: msg.content,
+                created_at: msg.created_at,
+            };
+            if (!isCurrentRoom && !isFromMe) {
+                room.unread_count = (room.unread_count || 0) + 1;
+                showToast(
+                    `#${room.name} • ${msg.sender}`,
+                    msg.content,
+                    () => selectRoom(room)
+                );
+            }
+            renderRooms();
+        }
+    }
+}
+
+function connectUserSocket() {
+    closeUserSocket();
+    if (!state.token || !state.user) return;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({ token: state.token });
+    const url = `${protocol}//${window.location.host}/ws/user?${params}`;
+    const socket = new WebSocket(url);
+    state.userSocket = socket;
+
+    socket.addEventListener("message", (event) => {
+        if (state.userSocket !== socket) return;
+        let payload;
+        try {
+            payload = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+        if (payload.type === "room_activity") {
+            handleRoomActivity(payload);
+        }
+    });
+
+    socket.addEventListener("close", (event) => {
+        if (state.userSocket !== socket) return;
+        state.userSocket = null;
+        if (event.code === 4001) {
+            handleSignOut("Session expired. Please sign in again.");
+            return;
+        }
+        if (state.token && state.user) {
+            state.userReconnectTimer = setTimeout(connectUserSocket, 2500);
+        }
+    });
 }
 
 function closeSocket() {
@@ -509,6 +756,12 @@ function connectWebSocket(room) {
             if (!state.searchQuery) {
                 appendMessage(payload.message);
             }
+            if (state.user && payload.message.user_id !== state.user.id) {
+                markActiveRoomRead(payload.message.id);
+            }
+        } else if (payload.type === "read_receipt" && payload.receipt) {
+            state.roomReads[payload.receipt.user_id] = payload.receipt;
+            refreshReadIndicators();
         } else if (payload.type === "message_updated" && payload.message) {
             updateMessageInDom(payload.message);
         } else if (payload.type === "message_deleted" && payload.message_id) {
@@ -638,6 +891,8 @@ async function selectRoom(room) {
     renderRooms();
     renderDms();
     await loadHistory(room);
+    await loadRoomReads(room);
+    await markActiveRoomRead();
     if (state.token && state.user) {
         connectWebSocket(room);
     }
@@ -672,6 +927,7 @@ async function loadDms() {
 }
 
 async function loadWorkspace() {
+    connectUserSocket();
     await Promise.all([loadRooms(), loadDms(), loadUsersDirectory()]);
 }
 

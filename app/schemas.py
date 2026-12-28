@@ -50,11 +50,20 @@ class RoomCreate(BaseModel):
         return value.strip()
 
 
+class LastMessagePreview(BaseModel):
+    id: int
+    sender: str
+    content: str
+    created_at: datetime
+
+
 class RoomOut(BaseModel):
     id: int
     name: str
     description: str
     is_dm: bool = False
+    unread_count: int = 0
+    last_message: LastMessagePreview | None = None
     created_at: datetime
 
 
@@ -77,7 +86,20 @@ class DMRoomOut(BaseModel):
     name: str
     is_dm: bool = True
     other_user: DMUserSummary
+    unread_count: int = 0
+    last_message: LastMessagePreview | None = None
     created_at: datetime
+
+
+class RoomReadRequest(BaseModel):
+    last_read_message_id: int | None = Field(default=None, ge=0)
+
+
+class ReadReceiptOut(BaseModel):
+    user_id: int
+    username: str
+    last_read_message_id: int
+    read_at: datetime
 
 
 class ReactionSummary(BaseModel):
