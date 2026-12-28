@@ -34,7 +34,18 @@ chatapp/
 
 ## Getting Started
 
-### 1. Create a virtual environment and install dependencies
+### Option A — Run the Full Stack with Docker Compose
+
+```bash
+cp .env.example .env
+docker compose up --build -d
+```
+
+Then open [http://127.0.0.1:8000](http://127.0.0.1:8000).
+
+### Option B — Local Python Dev Server + Docker PostgreSQL
+
+#### 1. Create a virtual environment and install dependencies
 
 ```bash
 python3 -m venv .venv
@@ -42,19 +53,19 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Configure environment variables
+#### 2. Configure environment variables
 
 ```bash
 cp .env.example .env
 ```
 
-### 3. Start PostgreSQL with Docker Compose
+#### 3. Start PostgreSQL with Docker Compose
 
 ```bash
-docker compose up -d
+docker compose up -d postgres
 ```
 
-### 4. Run the development server
+#### 4. Run the development server
 
 ```bash
 .venv/bin/uvicorn app.main:app --reload
