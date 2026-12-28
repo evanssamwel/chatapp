@@ -54,6 +54,29 @@ class RoomOut(BaseModel):
     id: int
     name: str
     description: str
+    is_dm: bool = False
+    created_at: datetime
+
+
+class DMCreate(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+
+    @field_validator("username")
+    @classmethod
+    def normalize_username(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class DMUserSummary(BaseModel):
+    id: int
+    username: str
+
+
+class DMRoomOut(BaseModel):
+    id: int
+    name: str
+    is_dm: bool = True
+    other_user: DMUserSummary
     created_at: datetime
 
 

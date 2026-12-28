@@ -28,6 +28,11 @@ class ChatRepository(Protocol):
     def list_rooms(self) -> list[dict[str, Any]]: ...
     def get_room(self, room_id: int) -> dict[str, Any] | None: ...
     def create_room(self, name: str, description: str = "") -> dict[str, Any]: ...
+    def is_room_member(self, room_id: int, user_id: int) -> bool: ...
+    def get_or_create_dm(
+        self, current_user_id: int, other_user_id: int
+    ) -> dict[str, Any]: ...
+    def list_dms(self, user_id: int) -> list[dict[str, Any]]: ...
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]: ...
     def create_message(
         self,
@@ -152,8 +157,9 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, name, description, created_at
+                    SELECT id, name, description, is_dm, created_at
                     FROM rooms
+                    WHERE is_dm = FALSE
                     ORDER BY id ASC
                     """
                 )
@@ -165,7 +171,7 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, name, description, created_at
+                    SELECT id, name, description, is_dm, created_at
                     FROM rooms
                     WHERE id = %s
                     """,
@@ -180,9 +186,9 @@ class PostgresRepository:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO rooms (name, description)
-                        VALUES (%s, %s)
-                        RETURNING id, name, description, created_at
+                        INSERT INTO rooms (name, description, is_dm)
+                        VALUES (%s, %s, FALSE)
+                        RETURNING id, name, description, is_dm, created_at
                         """,
                         (name, description),
                     )
@@ -192,6 +198,115 @@ class PostgresRepository:
                 return room
         except UniqueViolation as exc:
             raise RoomAlreadyExistsError(f"Room '{name}' already exists") from exc
+
+    def is_room_member(self, room_id: int, user_id: int) -> bool:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1
+                    FROM room_members
+                    WHERE room_id = %s AND user_id = %s
+                    """,
+                    (room_id, user_id),
+                )
+                return cur.fetchone() is not None
+
+    def get_or_create_dm(
+        self, current_user_id: int, other_user_id: int
+    ) -> dict[str, Any]:
+        low_id, high_id = sorted((current_user_id, other_user_id))
+        dm_key = f"{low_id}:{high_id}"
+        dm_name = f"dm-{low_id}-{high_id}"
+        pool = self._require_pool()
+
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, name, is_dm, created_at
+                    FROM rooms
+                    WHERE dm_key = %s
+                    """,
+                    (dm_key,),
+                )
+                room = cur.fetchone()
+                if room is None:
+                    cur.execute(
+                        """
+                        INSERT INTO rooms (name, description, is_dm, dm_key)
+                        VALUES (%s, '', TRUE, %s)
+                        ON CONFLICT (dm_key) DO UPDATE SET dm_key = EXCLUDED.dm_key
+                        RETURNING id, name, is_dm, created_at
+                        """,
+                        (dm_name, dm_key),
+                    )
+                    room = cur.fetchone()
+                    assert room is not None
+
+                cur.execute(
+                    """
+                    INSERT INTO room_members (room_id, user_id)
+                    VALUES (%s, %s), (%s, %s)
+                    ON CONFLICT (room_id, user_id) DO NOTHING
+                    """,
+                    (room["id"], current_user_id, room["id"], other_user_id),
+                )
+                cur.execute(
+                    "SELECT id, username FROM users WHERE id = %s",
+                    (other_user_id,),
+                )
+                other_user = cur.fetchone()
+            conn.commit()
+            assert other_user is not None
+            return {
+                "id": room["id"],
+                "name": room["name"],
+                "is_dm": True,
+                "other_user": other_user,
+                "created_at": room["created_at"],
+            }
+
+    def list_dms(self, user_id: int) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        r.id,
+                        r.name,
+                        r.is_dm,
+                        r.created_at,
+                        u.id AS other_id,
+                        u.username AS other_username
+                    FROM rooms r
+                    JOIN room_members rm_me
+                        ON rm_me.room_id = r.id AND rm_me.user_id = %s
+                    JOIN room_members rm_other
+                        ON rm_other.room_id = r.id AND rm_other.user_id <> %s
+                    JOIN users u
+                        ON u.id = rm_other.user_id
+                    WHERE r.is_dm = TRUE
+                    ORDER BY r.created_at DESC, r.id DESC
+                    """,
+                    (user_id, user_id),
+                )
+                rows = cur.fetchall()
+                return [
+                    {
+                        "id": row["id"],
+                        "name": row["name"],
+                        "is_dm": row["is_dm"],
+                        "created_at": row["created_at"],
+                        "other_user": {
+                            "id": row["other_id"],
+                            "username": row["other_username"],
+                        },
+                    }
+                    for row in rows
+                ]
 
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
         pool = self._require_pool()
