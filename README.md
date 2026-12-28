@@ -18,7 +18,15 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-### 3. Run the development server
+### 3. Start PostgreSQL with Docker Compose
+
+```bash
+docker compose up -d
+```
+
+This starts PostgreSQL 16 on port `5432` and automatically initializes the `rooms` and `messages` tables from `db/init.sql` (seeded with `#general` and `#random`).
+
+### 4. Run the development server
 
 ```bash
 uvicorn app.main:app --reload
