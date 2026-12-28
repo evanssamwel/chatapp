@@ -1,3 +1,4 @@
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,6 +35,7 @@ class ChatRepository(Protocol):
     ) -> dict[str, Any]: ...
     def list_dms(self, user_id: int) -> list[dict[str, Any]]: ...
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]: ...
+    def get_message(self, message_id: int) -> dict[str, Any] | None: ...
     def create_message(
         self,
         room_id: int,
@@ -41,6 +43,11 @@ class ChatRepository(Protocol):
         content: str,
         user_id: int | None = None,
     ) -> dict[str, Any]: ...
+    def update_message(self, message_id: int, content: str) -> dict[str, Any] | None: ...
+    def delete_message(self, message_id: int) -> bool: ...
+    def toggle_reaction(
+        self, message_id: int, user_id: int, emoji: str
+    ) -> list[dict[str, Any]]: ...
 
 
 class PostgresRepository:
@@ -308,15 +315,42 @@ class PostgresRepository:
                     for row in rows
                 ]
 
+    def _fetch_reactions_by_message(
+        self, cur: Any, message_ids: list[int]
+    ) -> dict[int, list[dict[str, Any]]]:
+        if not message_ids:
+            return {}
+        cur.execute(
+            """
+            SELECT mr.message_id, mr.emoji, u.username
+            FROM message_reactions mr
+            JOIN users u ON u.id = mr.user_id
+            WHERE mr.message_id = ANY(%s)
+            ORDER BY mr.created_at ASC, mr.id ASC
+            """,
+            (message_ids,),
+        )
+        grouped: dict[int, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+        for row in cur.fetchall():
+            grouped[row["message_id"]][row["emoji"]].append(row["username"])
+
+        result: dict[int, list[dict[str, Any]]] = {}
+        for msg_id, emoji_map in grouped.items():
+            result[msg_id] = [
+                {"emoji": emoji, "count": len(users), "users": users}
+                for emoji, users in emoji_map.items()
+            ]
+        return result
+
     def list_messages(self, room_id: int, limit: int = 50) -> list[dict[str, Any]]:
         pool = self._require_pool()
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, room_id, user_id, sender, content, created_at
+                    SELECT id, room_id, user_id, sender, content, edited_at, created_at
                     FROM (
-                        SELECT id, room_id, user_id, sender, content, created_at
+                        SELECT id, room_id, user_id, sender, content, edited_at, created_at
                         FROM messages
                         WHERE room_id = %s
                         ORDER BY created_at DESC, id DESC
@@ -326,7 +360,32 @@ class PostgresRepository:
                     """,
                     (room_id, limit),
                 )
-                return list(cur.fetchall())
+                messages = list(cur.fetchall())
+                reactions_map = self._fetch_reactions_by_message(
+                    cur, [m["id"] for m in messages]
+                )
+                for msg in messages:
+                    msg["reactions"] = reactions_map.get(msg["id"], [])
+                return messages
+
+    def get_message(self, message_id: int) -> dict[str, Any] | None:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, room_id, user_id, sender, content, edited_at, created_at
+                    FROM messages
+                    WHERE id = %s
+                    """,
+                    (message_id,),
+                )
+                msg = cur.fetchone()
+                if msg is None:
+                    return None
+                reactions_map = self._fetch_reactions_by_message(cur, [message_id])
+                msg["reactions"] = reactions_map.get(message_id, [])
+                return msg
 
     def create_message(
         self,
@@ -342,11 +401,74 @@ class PostgresRepository:
                     """
                     INSERT INTO messages (room_id, user_id, sender, content)
                     VALUES (%s, %s, %s, %s)
-                    RETURNING id, room_id, user_id, sender, content, created_at
+                    RETURNING id, room_id, user_id, sender, content, edited_at, created_at
                     """,
                     (room_id, user_id, sender, content),
                 )
                 message = cur.fetchone()
             conn.commit()
             assert message is not None
+            message["reactions"] = []
             return message
+
+    def update_message(self, message_id: int, content: str) -> dict[str, Any] | None:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE messages
+                    SET content = %s, edited_at = NOW()
+                    WHERE id = %s
+                    RETURNING id, room_id, user_id, sender, content, edited_at, created_at
+                    """,
+                    (content, message_id),
+                )
+                message = cur.fetchone()
+                if message is None:
+                    conn.rollback()
+                    return None
+                reactions_map = self._fetch_reactions_by_message(cur, [message_id])
+                message["reactions"] = reactions_map.get(message_id, [])
+            conn.commit()
+            return message
+
+    def delete_message(self, message_id: int) -> bool:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM messages WHERE id = %s RETURNING id",
+                    (message_id,),
+                )
+                deleted = cur.fetchone() is not None
+            conn.commit()
+            return deleted
+
+    def toggle_reaction(
+        self, message_id: int, user_id: int, emoji: str
+    ) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM message_reactions
+                    WHERE message_id = %s AND user_id = %s AND emoji = %s
+                    RETURNING id
+                    """,
+                    (message_id, user_id, emoji),
+                )
+                removed = cur.fetchone() is not None
+                if not removed:
+                    cur.execute(
+                        """
+                        INSERT INTO message_reactions (message_id, user_id, emoji)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (message_id, user_id, emoji) DO NOTHING
+                        """,
+                        (message_id, user_id, emoji),
+                    )
+                reactions_map = self._fetch_reactions_by_message(cur, [message_id])
+            conn.commit()
+            return reactions_map.get(message_id, [])
